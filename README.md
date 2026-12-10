@@ -47,3 +47,14 @@ change it). "Import my Dreamcast folder" scans `DC_LIBRARY`.
 (`~/.local/share/appimage-maker/appimage_maker.py`).
 
 No game data is included. Use discs you own.
+
+## Download
+
+A ready-to-run AppImage for x86-64 Linux is on the
+[Releases page](https://github.com/RAZIELGOD777/dreamcast-studio/releases). Make it executable and
+run it. Ghidra and the compilers are not bundled; install them as listed above.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The AppImage also bundles Python, Qt and PySide6, which keep their
+own licenses (PSF, LGPL v3).
