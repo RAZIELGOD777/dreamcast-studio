@@ -1,0 +1,6 @@
+# game data: discs, extracted programs, Ghidra projects and decompiled code stay local
+Projects/
+__pycache__/
+*.pyc
+*.AppImage
+*.AppImage.new
