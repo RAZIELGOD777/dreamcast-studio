@@ -5,7 +5,7 @@ Ghidra, read the C, and export it as C, C++ or Rust projects that compile for Li
 
 ## What it does
 
-- **Import** `.gdi` and `.cue` (Redump) discs. It reads the IP.BIN header (title, product code,
+- **Import** `.gdi`, `.cue` (Redump) and `.chd` (MAME, read directly, no chdman needed) discs. It reads the IP.BIN header (title, product code,
   version, region) and pulls out the boot program (`1ST_READ.BIN`).
 - **Decompile with Ghidra**: analyses the boot program as SuperH-4 code loaded at `0x8C010000` and
   exports every function as C, with globals and types.
@@ -33,7 +33,7 @@ libraries to study and port by hand.
 
 ```sh
 python3 dc_studio.py                         # the window
-python3 dc_studio.py --import game.gdi       # import a disc
+python3 dc_studio.py --import game.chd       # import a disc (.gdi, .cue or .chd)
 python3 dc_studio.py --decompile <project>   # Ghidra analysis + C export
 python3 dc_studio.py --convert <project> cpp|rust
 python3 dc_studio.py --build <project> c|cpp|rust linux|windows
@@ -47,6 +47,12 @@ change it). "Import my Dreamcast folder" scans `DC_LIBRARY`.
 (`~/.local/share/appimage-maker/appimage_maker.py`).
 
 No game data is included. Use discs you own.
+
+## Windows
+
+The code runs on Windows too (Ghidra's `.bat` launchers, MinGW-w64 `gcc`/`g++`, builds for Windows
+only). This has not been tested on real Windows yet. `build_windows.py` packs it into
+`DreamcastStudio.exe` from Linux using Wine, Windows Python and PyInstaller.
 
 ## Download
 

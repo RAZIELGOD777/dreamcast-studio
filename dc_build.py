@@ -27,13 +27,19 @@ CXX_FLAGS = ["-std=gnu++20", "-fpermissive", "-w", "-O1", "-fno-strict-aliasing"
 CLANG_FLAGS = ["-std=gnu17", "-w", "-Wno-error=int-conversion", "-Wno-error=incompatible-pointer-types",
                "-Wno-error=implicit-function-declaration", "-Wno-error=return-mismatch",
                "-Wno-error=incompatible-function-pointer-types"]
+WINDOWS = os.name == "nt"
+# On Windows the MinGW-w64 compilers (MSYS2 or WinLibs) are usually called plain gcc / g++.
 TOOLS = {
     ("c", "linux"): "gcc", ("c", "windows"): "x86_64-w64-mingw32-gcc",
     ("cpp", "linux"): "g++", ("cpp", "windows"): "x86_64-w64-mingw32-g++",
 }
+if WINDOWS:
+    TOOLS = {("c", "windows"): shutil.which("x86_64-w64-mingw32-gcc") and "x86_64-w64-mingw32-gcc" or "gcc",
+             ("cpp", "windows"): shutil.which("x86_64-w64-mingw32-g++") and "x86_64-w64-mingw32-g++" or "g++"}
 RUST_TARGET = {"linux": "x86_64-unknown-linux-gnu", "windows": "x86_64-pc-windows-gnu"}
-CARGO = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
-C2RUST = shutil.which("c2rust") or str(Path.home() / ".cargo/bin/c2rust")
+EXE = ".exe" if os.name == "nt" else ""
+CARGO = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / ("cargo" + EXE))
+C2RUST = shutil.which("c2rust") or str(Path.home() / ".cargo" / "bin" / ("c2rust" + EXE))
 
 KEYWORDS = set("""if else while for do return goto switch case break continue default sizeof struct union typedef
 enum const static void volatile extern register signed unsigned char short int long float double""".split())
@@ -341,6 +347,8 @@ def to_cpp(proj, log=print):
 def compile_all(root, lang, target, out, log, progress=None):
     """Compile every file; files that fail are replaced by a stand-in so the library still links."""
     ext = "c" if lang == "c" else "cpp"
+    if (lang, target) not in TOOLS:
+        raise BuildError("Building for Linux needs a Linux computer (or WSL); this one can build for Windows.")
     tool = TOOLS[(lang, target)]
     if not shutil.which(tool):
         raise BuildError("%s is not installed" % tool)
@@ -403,7 +411,7 @@ def link(objs, lang, target, out, log):
     rsp = out / "objects.rsp"
     rsp.write_text("\n".join('"%s"' % o for o in objs))
     if target == "linux":
-        subprocess.run(["ar", "rcs", str(out / "libgame.a"), "@" + str(rsp)], check=True, env=host_env())
+        subprocess.run([shutil.which("ar") or "ar", "rcs", str(out / "libgame.a"), "@" + str(rsp)], check=True, env=host_env())
         r = subprocess.run([tool, "-shared", "-o", str(out / "libgame.so"), "@" + str(rsp)], capture_output=True, text=True, env=host_env())
         made = ["libgame.so", "libgame.a"]
     else:
@@ -519,6 +527,8 @@ def build_rust(proj, target, out, log, progress=None):
     if not (rroot / "Cargo.toml").is_file():
         to_rust(proj, log)
     out.mkdir(parents=True, exist_ok=True)
+    if WINDOWS and target == "linux":
+        raise BuildError("Building for Linux needs a Linux computer (or WSL); this one can build for Windows.")
     tgt = RUST_TARGET[target]
     env = host_env(CARGO_TARGET_DIR=str(out / "cargo"), RUSTFLAGS="-A warnings")
     lib = rroot / "lib.rs"

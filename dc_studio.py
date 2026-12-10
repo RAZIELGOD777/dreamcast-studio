@@ -30,15 +30,33 @@ import dcdisc  # noqa: E402
 import dc_build  # noqa: E402
 
 # Projects live outside the program, so the studio also works when packed as a read-only AppImage.
-STUDIO_HOME = Path(os.environ.get("DC_STUDIO_HOME", Path.home() / "N64 Recomp Studio/Dreamcast Studio"))
+WINDOWS = os.name == "nt"
+STUDIO_HOME = Path(os.environ.get("DC_STUDIO_HOME", Path.home() / ("Dreamcast Studio" if WINDOWS
+                                                                    else "N64 Recomp Studio/Dreamcast Studio")))
 PROJECTS = STUDIO_HOME / "Projects"
 SCRIPTS = HERE / "ghidra_scripts"
-GHIDRA_HOME = Path("/opt/ghidra")
-HEADLESS = GHIDRA_HOME / "support/analyzeHeadless"
-GHIDRA_GUI = shutil.which("ghidra") or str(GHIDRA_HOME / "ghidraRun")
+def find_ghidra():
+    """GHIDRA_INSTALL_DIR, else /opt/ghidra on Linux, else the newest ghidra_* folder in the usual Windows places."""
+    if os.environ.get("GHIDRA_INSTALL_DIR"):
+        return Path(os.environ["GHIDRA_INSTALL_DIR"])
+    if not WINDOWS:
+        return Path("/opt/ghidra")
+    found = []
+    for base in (Path("C:/"), Path(os.environ.get("ProgramFiles", "C:/Program Files")), Path.home(),
+                 Path.home() / "Downloads", Path("C:/Tools")):
+        try:
+            found += [p for p in base.glob("ghidra*") if (p / "support" / "analyzeHeadless.bat").is_file()]
+        except OSError:
+            pass
+    return sorted(found)[-1] if found else Path("C:/ghidra")
+
+
+GHIDRA_HOME = find_ghidra()
+HEADLESS = GHIDRA_HOME / "support" / ("analyzeHeadless.bat" if WINDOWS else "analyzeHeadless")
+GHIDRA_GUI = str(GHIDRA_HOME / "ghidraRun.bat") if WINDOWS else (shutil.which("ghidra") or str(GHIDRA_HOME / "ghidraRun"))
 LOAD_ADDR = 0x8C010000
 LANGUAGE = "SuperH4:LE:32:default"
-DC_LIBRARY = Path(os.environ.get("DC_LIBRARY", "/mnt/6TB/Sega Dreamcast"))  # folder "Import my Dreamcast folder" scans
+DC_LIBRARY = Path(os.environ.get("DC_LIBRARY", Path.home() / "Dreamcast" if WINDOWS else "/mnt/6TB/Sega Dreamcast"))  # folder "Import my Dreamcast folder" scans
 
 
 def safe(s):
@@ -114,6 +132,8 @@ def reexport_cmd(proj):
 def ghidra_busy(proj):
     """True while any Ghidra (headless or the full window) has this game's project open."""
     gdir = str(proj / "ghidra")
+    if WINDOWS:          # no pgrep; Ghidra keeps a lock file while a project is open
+        return (proj / "ghidra" / "game.lock").exists()
     try:
         out = subprocess.run(["pgrep", "-af", "analyzeHeadless|ghidra"], capture_output=True, text=True,
                              env=dc_build.host_env()).stdout
@@ -169,7 +189,7 @@ def list_projects():
 
 # ---------------------------------------------------------------- window
 STYLE = """
-* { font-family: "Cantarell", "Noto Sans"; color: #e9e7f2; }
+* { font-family: "Cantarell", "Noto Sans", "Segoe UI"; color: #e9e7f2; }
 #root { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0b1020, stop:0.5 #121a33, stop:1 #26123a); }
 #sidebar { background: rgba(6, 8, 20, 0.6); border-right: 1px solid rgba(255,255,255,0.06); }
 #brand { font-size: 20px; font-weight: 800; letter-spacing: 3px; color: white; padding: 20px 18px 0 18px; }
@@ -219,6 +239,7 @@ QListWidget#funcs, QTreeWidget, QPlainTextEdit { background: rgba(0,0,0,0.28); b
     border-radius: 14px; padding: 6px; selection-background-color: #d81b60; }
 QListWidget#funcs::item { padding: 4px 6px; border-radius: 6px; }
 QListWidget#funcs::item:hover { background: rgba(255,255,255,0.07); }
+QHeaderView { background: transparent; border: none; }
 QHeaderView::section { background: transparent; color: #8f9bc0; border: none; padding: 6px; font-weight: 700; }
 QProgressBar { background: rgba(255,255,255,0.08); border: none; border-radius: 6px; height: 12px; text-align: center;
     color: white; font-size: 10px; }
@@ -367,7 +388,7 @@ def run_gui():
     sl = QVBoxLayout(side); sl.setContentsMargins(0, 0, 0, 14)
     brand = QLabel("◉ DREAMCAST\n    STUDIO"); brand.setObjectName("brand")
     brand_sub = QLabel("Import · Ghidra · read the C"); brand_sub.setObjectName("brandSub")
-    import_btn = GlowButton("＋  Import disc…", "primary", "#ff6d00", "Import a .gdi or .cue Dreamcast disc")
+    import_btn = GlowButton("＋  Import disc…", "primary", "#ff6d00", "Import a Dreamcast disc (.gdi, .cue or .chd)")
     scan_btn = GlowButton("⟳  Import my Dreamcast folder", None, "#7c4dff",
                           "Import every Dreamcast disc in %s" % DC_LIBRARY)
     games = QListWidget(); games.setObjectName("games")
@@ -452,6 +473,14 @@ def run_gui():
     tabs.addTab(logv, "  Log  ")
     ml.addWidget(tabs, 1)
     rl.addWidget(main, 1)
+
+    disc_cache = {}
+
+    def open_disc(path):
+        """Discs stay open while the window is, so CHD maps are decoded once."""
+        if path not in disc_cache:
+            disc_cache[path] = dcdisc.Disc(path)
+        return disc_cache[path]
 
     cur = {"proj": None, "info": None, "funcs": [], "proc": None}
 
@@ -605,7 +634,7 @@ def run_gui():
     def load_files(info):
         files_tree.clear()
         try:
-            d = dcdisc.Disc(info["disc"])
+            d = open_disc(info["disc"])
             fs = d.files()
         except Exception as e:
             QTreeWidgetItem(files_tree, ["Disc not available: %s" % e]); return
@@ -649,14 +678,14 @@ def run_gui():
 
     def choose_disc():
         fs, _ = QFileDialog.getOpenFileNames(win, "Import Dreamcast disc", str(DC_LIBRARY if DC_LIBRARY.is_dir() else Path.home()),
-                                             "Dreamcast discs (*.gdi *.cue)")
+                                             "Dreamcast discs (*.gdi *.cue *.chd)")
         if fs:
             run_import(fs)
 
     def import_folder():
-        found = sorted(str(p) for p in DC_LIBRARY.rglob("*") if p.suffix.lower() in (".gdi", ".cue"))
+        found = sorted(str(p) for p in DC_LIBRARY.rglob("*") if p.suffix.lower() in (".gdi", ".cue", ".chd"))
         if not found:
-            QMessageBox.information(win, "Dreamcast Studio", "No .gdi or .cue discs in %s" % DC_LIBRARY); return
+            QMessageBox.information(win, "Dreamcast Studio", "No .gdi, .cue or .chd discs in %s" % DC_LIBRARY); return
         run_import(found)
 
     def decompile():
@@ -664,7 +693,8 @@ def run_gui():
         if not proj:
             return
         if not HEADLESS.exists():
-            QMessageBox.warning(win, "Dreamcast Studio", "Ghidra is not installed at %s" % GHIDRA_HOME); return
+            QMessageBox.warning(win, "Dreamcast Studio", "Ghidra was not found at %s.\nInstall Ghidra, or set "
+                                "GHIDRA_INSTALL_DIR to its folder." % GHIDRA_HOME); return
         if ghidra_busy(proj):
             QMessageBox.information(win, "Dreamcast Studio",
                                     "Ghidra is already working on this game (from another window or the command "
@@ -733,7 +763,7 @@ def run_gui():
         proj, info = cur["proj"], cur["info"]
 
         def work(job):
-            d = dcdisc.Disc(info["disc"])
+            d = open_disc(info["disc"])
             return d.extract(proj / "files", lambda i, n, p: (job.progress.emit(i, n),
                                                                job.line.emit("  " + p) if i % 25 == 0 or i == n else None))
         log("Extracting every file to %s …" % (proj / "files"))
@@ -746,7 +776,14 @@ def run_gui():
     cpp_btn.clicked.connect(lambda: convert("cpp"))
     rust_btn.clicked.connect(lambda: convert("rust"))
     extract_btn.clicked.connect(extract_all)
-    folder_btn.clicked.connect(lambda: cur["proj"] and subprocess.Popen(["xdg-open", str(cur["proj"])], start_new_session=True, env=dc_build.host_env()))
+    def open_folder():
+        if not cur["proj"]:
+            return
+        if WINDOWS:
+            os.startfile(str(cur["proj"]))
+        else:
+            subprocess.Popen(["xdg-open", str(cur["proj"])], start_new_session=True, env=dc_build.host_env())
+    folder_btn.clicked.connect(open_folder)
     games.currentItemChanged.connect(lambda it, _p: it and show_project(Path(it.data(Qt.UserRole))))
     fsearch.textChanged.connect(filter_funcs)
     funcs.currentItemChanged.connect(lambda it, _p: show_function(it))
@@ -768,6 +805,8 @@ def run_gui():
 
 
 def main():
+    if WINDOWS and not sys.flags.utf8_mode and not getattr(sys, "frozen", False):
+        sys.exit(subprocess.call([sys.executable, "-X", "utf8"] + sys.argv))
     a = sys.argv[1:]
     if a[:1] == ["--import"] and len(a) > 1:
         for p in a[1:]:
