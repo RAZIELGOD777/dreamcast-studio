@@ -197,6 +197,26 @@ game. The build now writes `Projects/<game>/native/game`, a launcher the studio'
 (window, sound, no time limit). The studio no longer launches Flycast at all; a game without a
 native build cannot be played from it yet.
 
+## Quake III Arena (2026-12-13): third game, three programs
+
+The boot program is a 98 KB loader: it loads `QUAKE3/INTRO.BIN`, which loads the game,
+`QUAKE3/Q3_USA.BIN`, each over the last at 8C010000. The build now finds these by itself:
+`build_native.py --discover <seconds>` runs the game headless (pressing Start every 5 s to get past
+intros); when it jumps into a program the build lacks, the runtime saves that RAM to
+`snap_unknown.bin`, the build matches it against the disc's .BIN files, decompiles the match with
+Ghidra into `native/progs/<NAME>/` and builds again. A snapshot left by a run in the window is
+handled the same way by the next build. The studio's Build button uses `--discover 60`, and Play
+treats a newer snapshot as an out-of-date build. Quake III: INTRO.BIN (33 s in Ghidra), Q3_USA.BIN
+(130 s), 4,079 functions in all.
+
+Result: logo, intro, menus and the attract demo (full 3D, HUD), at 1-2x real time headless. Its
+music is CD audio: the game plays tracks 13 and 4 (PLAY by track, repeating) and they are in the mix
+at the levels the game sets. GD command 36 (a status query into the disc library's own block) is
+not answered; nothing seems to need it.
+
+Mixer: a loud mix (full-level CD music plus gunfire) clipped 1% of samples; the output now has a soft
+limiter above 3/4 of full scale instead of a hard clip.
+
 ## Sonic Adventure 2 (2026-12-13): second game
 
 Built from the studio's export with no game-specific work: 3,418 functions, 11 s. It boots, plays

@@ -136,6 +136,9 @@ def native_stale(proj):
     if not exe.is_file():
         return False
     built = exe.stat().st_mtime
+    snap = proj / "native" / "m1" / "snap_unknown.bin"          # the game loaded a program the build lacks
+    if snap.is_file() and snap.stat().st_mtime > built:
+        return True
     src = [p for p in (HERE / "native" / "runtime").glob("*.[ch]")] + list((HERE / "native").glob("*.py"))
     return any(p.stat().st_mtime > built for p in src)
 
@@ -805,6 +808,8 @@ def run_gui():
             penv.insert(k, v)
         proc.setProcessEnvironment(penv)
         cmd = [sys.executable, "-u", str(HERE / "native" / "build_native.py"), str(proj)]
+        if not then:                    # the button: also find the programs the game loads (Play's updates skip this)
+            cmd += ["--discover", "60"]
         logv.clear(); log("$ " + " ".join(cmd)); tabs.setCurrentWidget(logv)
         cur["native_proc"] = proc
         set_steps(project_state(proj), running="native")

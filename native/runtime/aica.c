@@ -807,6 +807,15 @@ static void dsp_run(void) {
     memset(d_mixs, 0, sizeof d_mixs);
 }
 
+/* the mix to 16 bits: untouched up to 3/4 of full scale, then rounded off towards full scale instead of
+ * clipped hard, so loud moments (music at full level plus gunfire) don't crackle */
+static int soft_limit(float x) {
+    const float knee = 24576.0f, room = 32767.0f - 24576.0f;
+    float a = fabsf(x);
+    if (a > knee) a = knee + room * tanhf((a - knee) / room);
+    return (int)(x < 0 ? -a : a);
+}
+
 static void voices_tick(void) {
     float L = 0, R = 0;
     int contrib_ch[8], n_contrib = 0;
@@ -892,8 +901,7 @@ static void voices_tick(void) {
     if (R16(MVOL_REG) & 0x8000) L = R = (L + R) * 0.5f;           /* MONO */
     if (fabs(L) > peak) peak = fabs(L);
     if (fabs(R) > peak) peak = fabs(R);
-    int l = L > 32767 ? 32767 : L < -32768 ? -32768 : (int)L;
-    int r = R > 32767 ? 32767 : R < -32768 ? -32768 : (int)R;
+    int l = soft_limit(L), r = soft_limit(R);
     if (audio_wanted) {
         if (ring_w - ring_r >= RING) ring_r++;        /* nobody drained: drop the oldest */
         ring[(ring_w % RING) * 2] = (int16_t)l; ring[(ring_w % RING) * 2 + 1] = (int16_t)r;

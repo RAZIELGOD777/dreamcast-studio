@@ -274,7 +274,8 @@ static uint32_t gd_cmd(SH4 *c, uint32_t cmd, uint32_t par) {
         break;
     }
     default:
-        hle_note("GD command %u (params at %08X) not handled", cmd, par);
+        hle_note("GD command %u (params at %08X: %08X %08X %08X %08X) not handled", cmd, par,
+                 rd32(c, par), rd32(c, par + 4), rd32(c, par + 8), rd32(c, par + 12));
         break;
     }
     static int debug_started;

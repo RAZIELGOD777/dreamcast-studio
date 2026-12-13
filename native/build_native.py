@@ -69,6 +69,45 @@ def export_disc(disc_path, out):
     stamp.write_text(src)
 
 
+def decompile_program(proj, meta, snap, log=print):
+    """The game jumped into a program this build lacks: RAM was saved to snap. Find that program among the disc's
+    .BIN files (most bytes in common), copy it to native/progs/<NAME>/ and export its C with Ghidra, as the studio
+    does for the boot program. Returns the program's name, or None."""
+    import dc_studio
+    ram = snap.read_bytes()[:0x10000]
+    disc = dcdisc.Disc(meta["disc"])
+    best, best_score = None, 0.0
+    for name, (lba, size) in disc.files().items():
+        if not name.upper().endswith(".BIN") or size < 4096:
+            continue
+        data = disc.read_file(name)[:len(ram)]
+        n = min(len(data), len(ram))
+        score = sum(1 for a, b in zip(data[:n], ram[:n]) if a == b) / max(n, 1)
+        if score > best_score:
+            best, best_score = (name, data), score
+    if not best or best_score < 0.8:
+        log("  the loaded program matches no .BIN on the disc (best %.0f%%)" % (best_score * 100))
+        return None
+    name = Path(best[0]).name
+    d = proj / "native" / "progs" / Path(name).stem
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_bytes(disc.read_file(best[0]))
+    log("  the game loads %s (%.0f%% of its bytes match RAM): decompiling it with Ghidra …" % (best[0], best_score * 100))
+    shutil.rmtree(d / "decomp", ignore_errors=True)
+    (d / "ghidra").mkdir(exist_ok=True)
+    cmd = [str(dc_studio.HEADLESS), str(d / "ghidra"), "game", "-import", str(d / name), "-overwrite",
+           "-loader", "BinaryLoader", "-loader-baseAddr", hex(dc_studio.LOAD_ADDR), "-processor", dc_studio.LANGUAGE,
+           "-scriptPath", str(dc_studio.SCRIPTS), "-postScript", "DcExportDecomp.java", str(d / "decomp")]
+    t0 = time.time()
+    with open(d / "ghidra.log", "w") as f:
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
+    if r.returncode or not (d / "decomp" / "functions.json").exists():
+        log("  Ghidra failed on %s (log: %s)" % (name, d / "ghidra.log"))
+        return None
+    log("  %s decompiled in %.0f s" % (name, time.time() - t0))
+    return name
+
+
 def sdl2_flags():
     """compile and link flags for SDL2 (the game window), or empty lists without it"""
     try:
@@ -113,6 +152,9 @@ def main():
     ap.add_argument("--no-disc", action="store_true", help="skip writing disc.img")
     ap.add_argument("--trace", action="store_true", help="every call through the runtime (for M1_TREE; slower)")
     ap.add_argument("--cc", default=os.environ.get("CC", "gcc"))
+    ap.add_argument("--discover", type=int, default=0, metavar="SECONDS",
+                    help="run the game headless this long; when it loads a program the build lacks, decompile that "
+                         "program and build again (up to 6 times)")
     args = ap.parse_args()
 
     proj = Path(args.project).resolve()
@@ -121,6 +163,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     print("== %s: native M1 build" % meta.get("title", proj.name))
 
+    # a program the game loaded in an earlier run (in the window, say) that this build lacks: decompile it now
+    snap = out / "snap_unknown.bin"
+    exe_old = out / "game_m1"
+    if snap.exists() and (not exe_old.exists() or snap.stat().st_mtime > exe_old.stat().st_mtime):
+        decompile_program(proj, meta, snap)
+        snap.unlink()
     boot = proj / "boot" / meta.get("boot", "1ST_READ.BIN")
     shutil.copyfile(boot, out / "1st_read.bin")
     if not args.no_disc:
@@ -204,6 +252,30 @@ def main():
                         'cd "$(dirname "$0")/m1" && M1_WINDOW=1 exec ./game_m1 . 0\n')
         game.chmod(0o755)
         print("  Play launcher -> %s" % game)
+
+    if args.discover:
+        rnd = int(os.environ.get("DCS_DISCOVER_ROUND", "0"))
+        snap = out / "snap_unknown.bin"
+        if snap.exists():
+            snap.unlink()
+        print("  checking for programs the game loads (running it headless for up to %d s) …" % args.discover)
+        # Start every 5 s, as a player skipping intros would: many games load their main program after the intro
+        presses = ",".join("start@%d:6" % f for f in range(600, args.discover * 120, 300))
+        env = dict(os.environ, M1_STALL="0", M1_PRESS=presses, M1_VMU="off")
+        env.pop("M1_WINDOW", None)
+        subprocess.run([str(exe), str(out), str(args.discover)], env=env, cwd=out,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if snap.exists() and rnd < 6:
+            if decompile_program(proj, meta, snap):
+                print("  building again with it …")
+                env = dict(os.environ, DCS_DISCOVER_ROUND=str(rnd + 1))
+                argv = [a for a in sys.argv[1:] if a != "--no-disc"] + ["--no-disc"]
+                sys.stdout.flush()
+                os.execve(sys.executable, [sys.executable, "-u", str(Path(__file__).resolve())] + argv, env)
+        elif snap.exists():
+            print("  still loading programs after 6 rounds; stopping here")
+        else:
+            print("  no untranslated programs were loaded")
 
     if args.run:
         print("  running the boot for up to %d s ..." % args.run)
