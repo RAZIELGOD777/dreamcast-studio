@@ -201,8 +201,8 @@ def is_wince(info):
 
 WINCE_NOTE = ("%s is a Windows CE game: on the console Microsoft's Windows CE kernel (0WINCEOS.BIN) runs the "
               "game as a Windows program (.EXE). The native build runs that program directly, with its graphics "
-              "(Direct3D) and controller (DirectInput) done by the studio's runtime. Not done yet: sound "
-              "(DirectSound) and VMU saves, so it plays silently and cannot save.")
+              "(Direct3D), controller (DirectInput), sound (DirectSound) and CD music done by the studio's "
+              "runtime. Not done yet: VMU saves, so it cannot save.")
 
 
 def native_stale(proj):

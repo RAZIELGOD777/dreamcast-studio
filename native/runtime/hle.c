@@ -245,6 +245,7 @@ void hle_cdda_sample(int16_t out[2]) {
     cd_at++;
 }
 
+static int tracks_data_at(uint32_t fad) { Track *t = track_at(fad - 150); return !t || t->data; }
 static void cd_play(uint32_t start, uint32_t end, uint32_t repeat) {
     cd_start = cd_fad = start; cd_end = end > start ? end : start + 1;
     cd_repeat = (int)(repeat & 15); cd_at = 588;
@@ -253,6 +254,23 @@ static void cd_play(uint32_t start, uint32_t end, uint32_t repeat) {
     cd_track = t ? t->num : -1;
     hle_note("CD audio: play FAD %u-%u (track %d), repeat %u", start, end, cd_track, repeat);
 }
+
+int hle_cd_track(int i, int *num, uint32_t *lba, uint32_t *sectors, int *data) {
+    if (i < 0 || i >= ntracks) return 0;
+    *num = tracks[i].num; *lba = tracks[i].lba; *sectors = tracks[i].sectors; *data = tracks[i].data;
+    return 1;
+}
+void hle_cd_play_tracks(int first, int last, int repeat) {
+    uint32_t start = 0, end = 0;
+    for (int k = 0; k < ntracks; k++) {
+        if (tracks[k].num == first) start = tracks[k].lba + 150;
+        if (tracks[k].num == last) end = tracks[k].lba + tracks[k].sectors + 150;
+    }
+    if (!start || tracks_data_at(start)) { hle_note("CD audio: no audio track %d", first); return; }
+    cd_play(start, end ? end : start + 1, repeat >= 15 ? 15u : (uint32_t)repeat);
+}
+void hle_cd_stop(void) { cd_state = CD_STOPPED; }
+int hle_cd_playing(void) { return cd_state == CD_PLAYING; }
 
 /* GETSCD: format 0 (all, 100 bytes) or 1 (Q channel, 14 bytes): audio status, then position */
 static void get_scd(SH4 *c, uint32_t format, uint32_t buf) {

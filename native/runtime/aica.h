@@ -12,4 +12,10 @@ void aica_sh4_write(SH4 *c, uint32_t off, uint32_t v, int size);
 void aica_report(FILE *out);
 void aica_audio_enable(int on);
 int aica_audio_take(int16_t *out, int max_frames);
+/* called once per 44.1 kHz output sample after the AICA's own mix; adds to it (16-bit sample units).
+ * mixing = 0 when nobody listens: only the play positions need to move. */
+extern void (*aica_extra_mix)(float *l, float *r, int mixing);
+/* levels a sound driver would set when the game has none of its own (Windows CE games): master
+ * volume full, CD audio inputs full, left and right */
+void aica_default_levels(void);
 #endif

@@ -262,7 +262,7 @@ Debug aids added: `M1_GDTRACE=<from>,<to>` (every GD-ROM call in those frames, t
 `M1_VOICEDBG=<sample>` prints the voices behind the first loud samples after it; `M1_NODSP=1`;
 the report lists each voice's level, pan, DSP send and envelope, and the DSP output levels.
 
-## Windows CE games (2026-12-13): W1, W2, W4 done, Ducati World is playable (no sound, no saves)
+## Windows CE games (2026-12-13): W1-W4 done, Ducati World is playable with sound (no saves yet)
 
 About one Dreamcast game in ten boots Microsoft's Windows CE (boot file 0WINCEOS.BIN) and runs as a
 Windows CE program, a PE .EXE (Ducati World: DUCATI.EXE). Running Microsoft's kernel would need the
@@ -271,7 +271,7 @@ Instead the runtime does what the kernel's loader does and stands in for the sys
 
 - Studio: for these games it decompiles the game's .EXE (biggest SH-4 Windows CE .EXE on the disc,
   Ghidra's PE loader) instead of the kernel. Play builds and runs them like any other game; the log
-  says once that sound and saves are not done.
+  says once that saves are not done.
 - Build (native/wince.py): the .EXE as a flat image at its base (exe.bin), wince.txt (base, entry), and
   imports.txt. COREDLL imports are by ordinal only; the names come from the export tables of the DLLs in
   the disc's own 0WINCEOS.BIN (read at build time; nothing of it is kept or run). The translator takes
@@ -307,12 +307,19 @@ Instead the runtime does what the kernel's loader does and stands in for the sys
   (its dialogs and soft reset). maple_get_pad gives the pad with M1_PRESS applied; M1_PRESS now knows
   rt/lt. \Device\... paths open as dummy driver handles.
 
+- W3 sound (runtime/dsound.c): IDirectSound, IDirectSoundBuffer, IDirectSoundNotify. Buffers keep their
+  samples in host memory (on the console: AICA sound RAM) with a decoded 16-bit copy made after each
+  Unlock; formats PCM 8/16 and the AICA's Yamaha 4-bit ADPCM (tag 0x20, what Ducati uses). Playing buffers
+  are mixed once per 44.1 kHz sample through aica_extra_mix (so they reach the window and M1_WAV) and
+  their positions move with virtual time even headless; notification events are set as positions pass.
+  CD music: the CD-ROM driver's DeviceIoControl codes (READ_TOC 0x24000, GET/SET_VOLUME 0x24014/0x24028,
+  STOP 0x24008, play tracks 0x25020 {first, last, repeats}) drive hle.c's CD audio player
+  (hle_cd_play_tracks), and wince_start sets the AICA levels a driver would (aica_default_levels).
+
 Ducati World: title, menus, bike and track choice and races work (3D track, bikes, HUD); right trigger
 (key W) is the throttle. It asks for a VMU and can continue without one.
 
 Next steps:
-- W3 sound: DirectSound buffers mixed into the audio output (Ducati: DirectSoundCreate fails now, the
-  game carries on silently).
 - W5: VMU saves through MapleDev (MapleEnumerateDevices returns nothing now), threads (CreateThread on
   the coroutines of threads.c), the unnamed COREDLL ordinals (#690 dialog, ...), resources.
 - Direct3D left for later: lighting states (Get/SetLightState are logged), lines/points, fog, VQ and

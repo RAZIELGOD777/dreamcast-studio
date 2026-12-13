@@ -20,6 +20,11 @@ uint8_t *hw_flash(void);
 
 uint32_t hw_get(uint32_t a);
 void hle_cdda_sample(int16_t out[2]);   /* CD audio, one stereo sample at 44.1 kHz */
+/* CD audio for Windows CE's CD-ROM driver: the disc's tracks and playing by track number */
+int hle_cd_track(int i, int *num, uint32_t *lba, uint32_t *sectors, int *data);   /* i-th track; 0 past the end */
+void hle_cd_play_tracks(int first, int last, int repeat);    /* repeat >= 15: for ever */
+void hle_cd_stop(void);
+int hle_cd_playing(void);
 void hw_set(uint32_t a, uint32_t v);
 void hw_raise(uint32_t ist, uint32_t bits);   /* ist: 0x005F6900 normal, 0x005F6904 external */
 void sh4_check_irq(SH4 *c);

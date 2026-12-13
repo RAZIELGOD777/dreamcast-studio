@@ -27,6 +27,7 @@
 #include "rt.h"
 #include "m1.h"
 #include "wince.h"
+#include "aica.h"
 
 uint8_t *g_vm;
 int g_wince;
@@ -739,9 +740,54 @@ API(FindFirstFileW) {
 }
 API(FindNextFileW) { Handle *h = h_get(ARG(0)); RET(h && h->type == H_FIND && find_next(c, h, ARG(1))); }
 API(FindClose) { Handle *h = h_get(ARG(0)); if (h) h->type = H_FREE; RET(1); }
+/* the CD-ROM driver (\Device\CDROM0): table of contents, volume and CD audio. Codes are
+ * CTL_CODE(FILE_DEVICE_CD_ROM, function, METHOD_BUFFERED, FILE_READ_ACCESS) = 0x24000 | function << 2. */
+static uint32_t cd_volume = 0xFFFFFFFFu;
+static void msf(SH4 *c, uint32_t at, uint32_t lba) {
+    uint32_t f = lba + 150;
+    wr8(c, at, 0); wr8(c, at + 1, (uint8_t)(f / 4500)); wr8(c, at + 2, (uint8_t)(f / 75 % 60)); wr8(c, at + 3, (uint8_t)(f % 75));
+}
 API(DeviceIoControl) {
-    hle_note("DeviceIoControl(%08X, code %08X, in %08X/%u, out %08X/%u) not handled", ARG(0), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5));
-    RET(0);
+    uint32_t code = ARG(1), in = ARG(2), insz = ARG(3), out = ARG(4), outsz = ARG(5), done = ARG(6);
+    uint32_t n = 0;
+    switch (code) {
+    case 0x24000: {                                  /* READ_TOC: CDROM_TOC, tracks as MSF, then the lead-out */
+        int num, data, k = 0, first = 0, last = 0;
+        uint32_t lba, sectors, end = 0;
+        for (uint32_t i = 0; i < 804 && i < outsz; i += 4) wr32(c, out + i, 0);
+        for (int i = 0; hle_cd_track(i, &num, &lba, &sectors, &data) && k < 99; i++, k++) {
+            uint32_t t = out + 4 + 8u * (uint32_t)k;
+            wr8(c, t + 1, (uint8_t)(0x10 | (data ? 4 : 0)));
+            wr8(c, t + 2, (uint8_t)num);
+            msf(c, t + 4, lba);
+            if (!first) first = num;
+            last = num;
+            end = lba + sectors;
+        }
+        uint32_t t = out + 4 + 8u * (uint32_t)k;
+        wr8(c, t + 1, 0x14); wr8(c, t + 2, 0xAA); msf(c, t + 4, end);
+        uint32_t len = 2 + 8u * (uint32_t)(k + 1);
+        wr8(c, out, (uint8_t)(len >> 8)); wr8(c, out + 1, (uint8_t)len);
+        wr8(c, out + 2, (uint8_t)first); wr8(c, out + 3, (uint8_t)last);
+        n = 804;
+        break;
+    }
+    case 0x24014: if (outsz >= 4) wr32(c, out, cd_volume); n = 4; break;               /* GET_VOLUME */
+    case 0x24028: if (insz >= 4) cd_volume = rd32(c, in); break;                       /* SET_VOLUME */
+    case 0x24008: hle_cd_stop(); break;                                                /* STOP_AUDIO */
+    case 0x25020:                                    /* play audio tracks {first, last, repeats} */
+        if (insz >= 12) hle_cd_play_tracks((int)rd32(c, in), (int)rd32(c, in + 4), (int)rd32(c, in + 8));
+        break;
+    default: {
+        static int logged;
+        if (logged++ < 20)
+            hle_note("DeviceIoControl(%08X, code %08X, in %08X/%u, out %08X/%u) not handled", ARG(0), code, in, insz, out, outsz);
+        RET(0);
+        return;
+    }
+    }
+    if (done) wr32(c, done, n);
+    RET(1);
 }
 
 /* synchronisation: one game thread for now, so waits only check the state */
@@ -913,8 +959,6 @@ API(TerminateProcess) { m1_stop(c, "the game ended its process", c->pr); }
 
 /* DirectX and the controllers: answered in the next steps (W2 graphics, W3 sound, W4 input) */
 #define E_FAIL 0x80004005u
-API(DirectSoundCreate) { hle_note("DirectSoundCreate: not supported yet (step W3)"); RET(E_FAIL); }
-API(DirectSoundEnumerateW) { RET(0); }
 API(MapleEnumerateDevices) { RET(0); }
 API(MapleCreateDevice) { RET(E_FAIL); }
 
@@ -946,7 +990,7 @@ static const struct { const char *name; ApiFn fn; } apis[] = {
     A(SetBkColor), A(SetBkMode), A(SetTextColor), A(ExtTextOutW), A(FindResourceW), A(LoadResource),
     A(RegOpenKeyExW), A(RegCreateKeyExW), A(RegCloseKey), A(RegQueryValueExW), A(RegSetValueExW),
     A(SetFirmwareValues), A(ResetToFirmware), A(ExitThread), A(TerminateProcess),
-    {"DirectDrawCreate", wce_DirectDrawCreate}, A(DirectSoundCreate), A(DirectSoundEnumerateW), {"DirectInputCreateW", wce_DirectInputCreateW},
+    {"DirectDrawCreate", wce_DirectDrawCreate}, {"DirectSoundCreate", wce_DirectSoundCreate}, {"DirectSoundEnumerateW", wce_DirectSoundEnumerateW}, {"DirectInputCreateW", wce_DirectInputCreateW},
     A(MapleEnumerateDevices), A(MapleCreateDevice),
 #undef A
 };
@@ -960,6 +1004,7 @@ uint32_t wce_alloc(uint32_t n) { uint32_t a = gmalloc(n); if (a) memset(g_vm + a
 void wce_free(uint32_t a) { gfree(a); }
 uint8_t *wce_ptr(uint32_t a) { return P(a); }
 void wce_advance_ms(SH4 *c, uint32_t ms) { advance_ms(c, ms); }
+void wce_event_set(uint32_t h) { Handle *x = h_get(h); if (x && x->type == H_EVENT) x->signaled = 1; }
 uint32_t wce_time_ms(SH4 *c) { return (uint32_t)vtime_ms(c); }
 /* a thunk for a function written in C (a COM method, say): unwritten ones (fn NULL) return ret */
 uint32_t wince_thunk_fn(const char *dll, const char *name, void (*fn)(SH4 *c), uint32_t ret) {
@@ -1029,6 +1074,7 @@ int wince_init(const char *dir) {
 }
 
 void wince_start(SH4 *c) {
+    aica_default_levels();                 /* what the kernel's sound driver sets up: CD audio audible */
     c->r[15] = STACK_TOP;
     sh4_set_sr(c, 0x000000F0u);          /* user mode */
     c->fpscr = 0x00040001u;
@@ -1090,6 +1136,7 @@ void wince_report(FILE *out) {
     if (!g_wince) return;
     d3d_report(out);
     dinput_report(out);
+    dsound_report(out);
     fprintf(out, "\nWindows CE program %s: heap %u KB in use (peak %u KB), %lu files opened, %lu not found\n",
             exe_name, heap_now / 1024, heap_peak / 1024, files_opened, files_missing);
     fprintf(out, "system functions the game called (* = not written yet):\n");

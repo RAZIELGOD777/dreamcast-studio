@@ -24,5 +24,9 @@ uint32_t wince_thunk_fn(const char *dll, const char *name, void (*fn)(SH4 *c), u
 void wce_DirectDrawCreate(SH4 *c);          /* d3d.c */
 void d3d_report(FILE *out);
 void wce_DirectInputCreateW(SH4 *c);
+void wce_event_set(uint32_t handle);
+void wce_DirectSoundCreate(SH4 *c);
+void wce_DirectSoundEnumerateW(SH4 *c);
+void dsound_report(FILE *out);
 void dinput_report(FILE *out);
 #endif

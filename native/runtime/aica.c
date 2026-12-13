@@ -669,6 +669,12 @@ static uint32_t wav_frames;
 static double peak;
 
 void aica_audio_enable(int on) { audio_wanted = on; }
+void (*aica_extra_mix)(float *l, float *r, int mixing);
+void aica_default_levels(void) {
+    W16(MVOL_REG, 15);
+    W16(0x2000 + 16 * 4, 15u << 8 | 0x0F);
+    W16(0x2000 + 17 * 4, 15u << 8 | 0x1F);
+}
 
 int aica_audio_take(int16_t *out, int max) {
     int n = 0;
@@ -899,6 +905,7 @@ static void voices_tick(void) {
     float m = gain_send[mv];
     L *= m; R *= m;
     if (R16(MVOL_REG) & 0x8000) L = R = (L + R) * 0.5f;           /* MONO */
+    if (aica_extra_mix) aica_extra_mix(&L, &R, mixing);           /* Windows CE DirectSound buffers */
     if (fabs(L) > peak) peak = fabs(L);
     if (fabs(R) > peak) peak = fabs(R);
     int l = soft_limit(L), r = soft_limit(R);
