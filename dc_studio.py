@@ -123,17 +123,10 @@ def headless_cmd(proj):
 
 
 def play_cmd(proj, disc):
-    """How to play the game: the native build once one exists (native/game), else Flycast."""
+    """How to play the game: its native build (native/game), or None until one is built."""
     native = proj / "native" / ("game.exe" if WINDOWS else "game")
     if native.is_file():
         return [str(native), disc], "native build"
-    exe = shutil.which("flycast") or shutil.which("flycast.exe")
-    if exe:
-        return [exe, disc], "Flycast"
-    if not WINDOWS and shutil.which("flatpak"):
-        r = subprocess.run(["flatpak", "info", "org.flycast.Flycast"], capture_output=True, env=dc_build.host_env())
-        if r.returncode == 0:
-            return ["flatpak", "run", "org.flycast.Flycast", disc], "Flycast"
     return None, None
 
 
@@ -435,7 +428,7 @@ def run_gui():
                             "Open this game's Ghidra project in the full Ghidra window")
     extract_btn = GlowButton("📦  Extract all files", None, "#26c6da", "Copy every file off the disc into the project")
     folder_btn = GlowButton("📁  Project folder", None, "#9ccc65", "Open the project folder")
-    play_btn = GlowButton("▶  Play", "play", "#00e676", "Play the game (the native build once one exists, else Flycast)")
+    play_btn = GlowButton("▶  Play", "play", "#00e676", "Play the native build of the game")
     for b in (play_btn, decomp_btn, ghidra_btn, extract_btn, folder_btn):
         actions.addWidget(b)
     actions.addStretch()
@@ -545,8 +538,10 @@ def run_gui():
         ghidra_btn.setEnabled(st["analysed"] and not busy)
         extract_btn.setEnabled(not busy)
         folder_btn.setEnabled(True)
-        play_btn.setEnabled(Path(info["disc"]).exists())
-        play_btn.setToolTip("Play %s (%s)" % (info["title"], play_cmd(proj, info["disc"])[1] or "install Flycast to play"))
+        native = play_cmd(proj, info["disc"])[0]
+        play_btn.setEnabled(bool(native) and Path(info["disc"]).exists())
+        play_btn.setToolTip("Play %s (native build)" % info["title"] if native else
+                            "No native build yet: python3 native/build_native.py %s" % proj)
         can = st["exported"] and not busy and not cur.get("busy")
         for b in (lin_btn, win_btn, cpp_btn, rust_btn):
             b.setEnabled(can)
@@ -801,8 +796,8 @@ def run_gui():
         proj, info = cur["proj"], cur["info"]
         cmd, how = play_cmd(proj, info["disc"])
         if not cmd:
-            QMessageBox.information(win, "Dreamcast Studio", "Install Flycast to play games:\n"
-                                    "flatpak install flathub org.flycast.Flycast")
+            QMessageBox.information(win, "Dreamcast Studio", "This game has no native build yet:\n"
+                                    "python3 native/build_native.py %s" % proj)
             return
         subprocess.Popen(cmd, start_new_session=True, env=dc_build.host_env(),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

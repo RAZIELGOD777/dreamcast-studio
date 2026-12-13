@@ -1,7 +1,7 @@
 # Native Dreamcast games: plan
 
 Goal: games such as Army Men: Sarge's Heroes running as native Linux programs (like the N64
-studio's ports), started from the studio's ▶ Play button. Until then, Play uses Flycast.
+studio's ports), started from the studio's ▶ Play button. The studio has no emulator: Play runs only native builds.
 
 A native build needs two parts:
 1. **A recompiler**: SH-4 machine code → C, for every function of `1ST_READ.BIN` (and of code the
@@ -181,7 +181,8 @@ everything mixed to a WAV file in any run. Army Men: title music, movie sound, m
 mission music (ADPCM rings) and gunfire all play.
 
 The build now writes `Projects/<game>/native/game`, a launcher the studio's Play button uses in
-place of Flycast (window, sound, no time limit).
+(window, sound, no time limit). The studio no longer launches Flycast at all; a game without a
+native build cannot be played from it yet.
 
 ## M3/M4 decision (2026-12-13)
 
