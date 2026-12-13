@@ -70,3 +70,52 @@ void pvr_report(FILE *out) {
     fprintf(out, "PowerVR: renders %lu; lists ended: opaque %lu, opaque mod %lu, translucent %lu, trans mod %lu, punch-through %lu; "
             "polygon headers %lu, vertices %lu\n", n_renders, n_lists[0], n_lists[1], n_lists[2], n_lists[3], n_lists[4], n_polys, n_verts);
 }
+
+/* ---- the YUV converter ------------------------------------------------------------------------------
+ * Video players send YUV420 macroblocks (384 bytes: U 8x8, V 8x8, then Y as four 8x8 blocks: top left, top
+ * right, bottom left, bottom right) to 0x10800000. The converter writes them as a YUV422 texture (U Y0 V Y1
+ * per pixel pair) at TA_YUV_TEX_BASE, (ctrl & 63) + 1 macroblocks across and ((ctrl >> 8) & 63) + 1 down,
+ * and raises "YUV done" (ISTNRM bit 6) when the last one is in. Rows are written linearly here; M3 checks
+ * that against the texture layout the renderer expects. */
+static uint32_t yuv_base, yuv_w, yuv_h, yuv_mb, yuv_fill;
+static uint8_t yuv_buf[384];
+static unsigned long n_yuv_frames;
+
+void pvr_yuv_setup(uint32_t base, uint32_t ctrl) {
+    yuv_base = base & 0x00FFFFF8u;
+    yuv_w = (ctrl & 63) + 1;
+    yuv_h = ((ctrl >> 8) & 63) + 1;
+    yuv_mb = 0;
+    yuv_fill = 0;
+}
+
+static void yuv_macroblock(SH4 *c) {
+    uint32_t mx = yuv_mb % yuv_w, my = yuv_mb / yuv_w, stride = yuv_w * 16 * 2;
+    const uint8_t *u = yuv_buf, *v = yuv_buf + 64, *y = yuv_buf + 128;
+    for (int py = 0; py < 16; py++) {
+        for (int px = 0; px < 16; px += 2) {
+            int blk = (py >= 8) * 2 + (px >= 8);
+            const uint8_t *yb = y + blk * 64 + (py & 7) * 8 + (px & 7);
+            uint8_t cu = u[(py >> 1) * 8 + (px >> 1)], cv = v[(py >> 1) * 8 + (px >> 1)];
+            uint32_t word = cu | (uint32_t)yb[0] << 8 | (uint32_t)cv << 16 | (uint32_t)yb[1] << 24;
+            uint32_t off = yuv_base + (my * 16 + (uint32_t)py) * stride + (mx * 16 + (uint32_t)px) * 2;
+            wr32(c, 0xA4000000u | off, word);
+        }
+    }
+    if (++yuv_mb >= yuv_w * yuv_h) {
+        yuv_mb = 0;
+        n_yuv_frames++;
+        hw_later(c, 0x005F6900, 1u << 6, 2000, NULL);       /* YUV done */
+    }
+}
+
+void pvr_yuv_write(SH4 *c, uint32_t v) {
+    memcpy(yuv_buf + yuv_fill, &v, 4);
+    yuv_fill += 4;
+    if (yuv_fill == 384) { yuv_fill = 0; yuv_macroblock(c); }
+}
+
+void pvr_yuv_report(FILE *out) {
+    fprintf(out, "YUV converter: %lu frames (%ux%u macroblocks, texture at %06X); now %u macroblocks + %u bytes in\n",
+            n_yuv_frames, yuv_w, yuv_h, yuv_base, yuv_mb, yuv_fill);
+}

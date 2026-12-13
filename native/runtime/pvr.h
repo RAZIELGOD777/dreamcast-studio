@@ -8,4 +8,7 @@ void pvr_list_init(void);
 #include "sh4rt.h"
 void pvr_start_render(SH4 *c);
 void pvr_report(FILE *out);
+void pvr_yuv_setup(uint32_t base, uint32_t ctrl);
+void pvr_yuv_write(SH4 *c, uint32_t v);
+void pvr_yuv_report(FILE *out);
 #endif

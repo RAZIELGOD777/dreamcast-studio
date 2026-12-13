@@ -20,6 +20,8 @@
 static uint8_t *vram, *aram, *flash, ocram[0x4000];
 static uint32_t sq[2][8];
 static void ch2_dma(SH4 *c);
+static void g2_dma(SH4 *c, int ch);
+static void pvr_dma(SH4 *c);
 
 /* ---- register file with statistics ---------------------------------------------------------- */
 typedef struct { uint32_t addr, val, reads, writes, first_fn; uint8_t used; } Reg;
@@ -324,6 +326,7 @@ void hw_wr(SH4 *c, uint32_t a, uint32_t v, int size) {
     }
     if (e >= 0x10000000u && e < 0x14000000u) {                    /* TA FIFO and texture paths */
         if (e < 0x10800000u) { ta_bytes += (unsigned)size; if (size == 4) pvr_ta_write(v); }
+        else if (e < 0x11000000u) { if (size == 4) pvr_yuv_write(c, v); }             /* YUV converter */
         else if (e >= 0x11000000u && e < 0x12000000u) { arr_wr(vram + vram64(e), v, size); tex_bytes += (unsigned)size; }
         return;
     }
@@ -332,7 +335,15 @@ void hw_wr(SH4 *c, uint32_t a, uint32_t v, int size) {
     else r->val = v;
     if (e == 0x005F8014) { r->writes++; pvr_start_render(c); return; }         /* STARTRENDER */
     if (e == 0x005F8144 && (v & 0x80000000u)) pvr_list_init();               /* TA_LIST_INIT */
+    if (e == 0x005F8148) pvr_yuv_setup(v, reg(0x005F814C)->val);               /* TA_YUV_TEX_BASE */
+    if (e == 0x005F814C) pvr_yuv_setup(reg(0x005F8148)->val, v);               /* TA_YUV_TEX_CTRL */
+    if (e == 0x005F7C18 && (v & 1)) { r->writes++; r->val = 1; pvr_dma(c); return; }   /* SB_PDST */
     if (e == 0x005F6808 && (v & 1)) { r->writes++; ch2_dma(c); return; }      /* SB_C2DST */
+    if (e >= 0x005F7800 && e < 0x005F7880 && (e & 0x1F) == 0x18 && (v & 1)) {   /* SB_ADST/E1ST/E2ST/DDST */
+        r->writes++; r->val = 1;
+        g2_dma(c, (int)((e - 0x005F7800) >> 5));
+        return;
+    }
     if (e == 0x005F6C18 && (v & 1) && (reg(0x005F6C14)->val & 1)) {  /* SB_MDST: start maple DMA */
         r->writes++;
         maple_dma(c);
@@ -341,6 +352,55 @@ void hw_wr(SH4 *c, uint32_t a, uint32_t v, int size) {
     r->writes++;
     if (!r->first_fn) r->first_fn = fn_of(c->pc);
     tr(c, 'W', e, v, size);
+}
+
+/* PVR DMA: system RAM (PDSTAR) <-> PowerVR memory (PDSTAP), PDLEN bytes, PDDIR 1 = to RAM; end: ISTNRM bit 11 */
+static unsigned long n_pvrdma, pvrdma_bytes;
+static void pvr_dma_done(void) { reg(0x005F7C18)->val = 0; }
+static void pvr_dma(SH4 *c) {
+    if (!(reg(0x005F7C14)->val & 1)) { reg(0x005F7C18)->val = 0; return; }
+    uint32_t pv = reg(0x005F7C00)->val & 0x1FFFFFE0u, ram = reg(0x005F7C04)->val & 0x1FFFFFE0u;
+    uint32_t len = reg(0x005F7C08)->val & 0x00FFFFE0u, dir = reg(0x005F7C0C)->val & 1;
+    for (uint32_t i = 0; i < len; i += 4) {
+        if (dir) wr32(c, 0xA0000000u | (ram + i), rd32(c, 0xA0000000u | (pv + i)));
+        else wr32(c, 0xA0000000u | (pv + i), rd32(c, 0xA0000000u | (ram + i)));
+    }
+    n_pvrdma++; pvrdma_bytes += len;
+    reg(0x005F7C00)->val = pv + len;
+    reg(0x005F7C04)->val = ram + len;
+    hw_later(c, 0x005F6900, 1u << 11, 2000 + len / 4, pvr_dma_done);
+}
+
+/* G2 DMA, channels 0-3 (AICA, ext 1, ext 2, dev) at 005F7800 + 0x20 * ch: STAG (G2 address), STAR (system
+ * RAM), LEN (bit 31: switch off when done), DIR (1: G2 -> RAM), TSEL, EN, ST, SUSP. Copies at once, signals
+ * the end (ISTNRM bit 15 + ch) about as late as the 25 MB/s bus would */
+static unsigned long n_g2[4], g2_bytes[4];
+static void g2_done0(void) { reg(0x005F7818)->val = 0; }
+static void g2_done1(void) { reg(0x005F7838)->val = 0; }
+static void g2_done2(void) { reg(0x005F7858)->val = 0; }
+static void g2_done3(void) { reg(0x005F7878)->val = 0; }
+static void g2_dma(SH4 *c, int ch) {
+    static void (*const done[4])(void) = {g2_done0, g2_done1, g2_done2, g2_done3};
+    uint32_t b = 0x005F7800 + 0x20u * (uint32_t)ch;
+    if (!(reg(b + 0x14)->val & 1)) { reg(b + 0x18)->val = 0; return; }     /* not enabled */
+    uint32_t g2 = reg(b)->val & 0x1FFFFFE0u, ram = reg(b + 4)->val & 0x1FFFFFE0u;
+    uint32_t lenr = reg(b + 8)->val, len = lenr & 0x7FFFFFE0u, dir = reg(b + 12)->val & 1;
+    for (uint32_t i = 0; i < len; i += 4) {
+        if (dir) wr32(c, 0xA0000000u | (ram + i), rd32(c, 0xA0000000u | (g2 + i)));
+        else wr32(c, 0xA0000000u | (g2 + i), rd32(c, 0xA0000000u | (ram + i)));
+    }
+    n_g2[ch]++; g2_bytes[ch] += len;
+    static FILE *g2log; static int g2log_init;                /* M1_G2DUMP=file: AICA-bound bytes, for checking audio */
+    if (!g2log_init) { g2log_init = 1; const char *f = getenv("M1_G2DUMP"); if (f) g2log = fopen(f, "wb"); }
+    if (g2log && !dir && ch == 0) {
+        fprintf(g2log, "%08X %08X ", g2, len);
+        for (uint32_t i = 0; i < len; i += 4) { uint32_t w = rd32(c, 0xA0000000u | (ram + i)); fwrite(&w, 4, 1, g2log); }
+        fputc('\n', g2log);
+    }
+    reg(b)->val = g2 + len;
+    reg(b + 4)->val = ram + len;
+    if (lenr & 0x80000000u) reg(b + 0x14)->val = 0;
+    hw_later(c, 0x005F6900, 1u << (15 + ch), 2000 + len * 8, done[ch]);
 }
 
 /* channel 2 DMA: RAM (DMAC SAR2, DMATCR2 x 32 bytes) to the TA, texture memory or VRAM */
@@ -375,8 +435,11 @@ void hw_report(FILE *out) {
     qsort(list, k, sizeof(Reg), cmp_reg);
     maple_report(out);
     pvr_report(out);
+    pvr_yuv_report(out);
+    fprintf(out, "PVR DMA: %lu transfers, %lu bytes\n", n_pvrdma, pvrdma_bytes);
     aica_report(out);
-    fprintf(out, "ch2 DMA: %lu transfers, %lu bytes\n", n_ch2, ch2_bytes);
+    fprintf(out, "ch2 DMA: %lu transfers, %lu bytes; G2 DMA: AICA %lu (%lu bytes), ext1 %lu, ext2 %lu, dev %lu\n",
+            n_ch2, ch2_bytes, n_g2[0], g2_bytes[0], n_g2[1], n_g2[2], n_g2[3]);
     fprintf(out, "\n");
     fprintf(out, "registers the game keeps reading (more than 1000 reads, few writes):\n");
     for (unsigned i = 0; i < k; i++)

@@ -96,6 +96,8 @@ game renders every frame, with interrupts and its two threads running for as lon
 | PowerVR signalling (no drawing yet): Tile Accelerator parameter parser, end-of-list and render-done interrupts, ch2 DMA to the TA | `native/runtime/pvr.c` |
 | AICA: ARM7 interpreter (written from the ARM reference), AICA registers, interrupts both ways, timers on the 44.1 kHz clock, voice play positions (no sound output yet). The game's own sound driver runs on it | `native/runtime/aica.c` |
 | Interrupts that follow a kernel's deferred reschedule (`rte` to its own code before really returning) | `main.c` |
+| G2 DMA (system RAM to AICA sound RAM, channels 0–3, end interrupts 15–18): how Sofdec's raw-audio server feeds its stream buffers | `native/runtime/hw.c` |
+| YUV converter (macroblocks at 0x10800000, by CPU or ch2 DMA, written as a YUV422 texture at `TA_YUV_TEX_BASE`, "YUV done" interrupt) and PVR DMA (end interrupt 11) | `native/runtime/pvr.c`, `hw.c` |
 
 Debug aids, all from the environment when running `game_m1`:
 - `M1_TREE=<addr>[,<lines>]` (and `M1_TREE_AFTER=<frame>`): call tree under a function, with arguments
@@ -105,12 +107,19 @@ Debug aids, all from the environment when running `game_m1`:
 - `M1_AICALOG=1`, `M1_ARMBP=<arm addr>`: AICA register writes, key-ons and ARM registers, to `aica.txt`.
 - `M1_GDLOG=1`: every disc read in the report notes.
 - `M1_STALL=<frames>`: stop after this many frames with no new code (default 600, 0 = never).
+- `M1_G2DUMP=<file>`: every G2 DMA transfer to sound RAM (address, length, data), to check audio.
 
-Where it stops now: the intro movie (`MIDWAYLOGO.SFD`, CRI Sofdec). The video decoder runs, but the
-player never writes any audio into its two sound buffers or starts them, and it stops reading the
-file after 452 of 2,028 sectors. Next: find why Sofdec's audio path (ADX in the SFD) produces nothing.
-That could be something the demuxer reads from hardware, or timing. If that takes long, a per-game
-patch can skip the movie.
+Intro movies now play through with their sound: both logo movies (`MIDWAYLOGO.SFD`, `SAFFIRELOGO.SFD`)
+decode, about 18 s of stereo PCM reaches the two AICA stream voices, and the game goes on to load the
+menu art, HUD, models and `MINTRO.STR` (tested to 70,000 frames). Two runtime fixes got there:
+- After a kernel's deferred `rte` the runtime still counted itself inside the interrupt, so no other
+  interrupt came in from then on. It now leaves interrupt mode there.
+- Lowering IMASK (or clearing BL) now lets a pending interrupt in at once. Before, a game that masked
+  interrupts, queued a DMA, unmasked and then polled could miss the end interrupt for good.
+- `M1_G2DUMP=<file>` writes every RAM-to-AICA transfer (address, length, bytes) so the audio can be checked.
+
+The default stall check (600 frames with no new code) can stop the run during the long menu/attract
+loop; run with `M1_STALL=0` to go further.
 
 Also left for M2: the VMU save file and an SDL front end for the pad (it needs M3's window).
 

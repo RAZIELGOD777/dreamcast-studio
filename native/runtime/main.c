@@ -294,10 +294,24 @@ void sh4_sleep(SH4 *c, uint32_t pc) {
     hw_tick(c, 2000);
 }
 
+static uint32_t imask_fn, imask_caller, imask_pr;          /* who last masked all interrupts (IMASK 15) */
+static unsigned long long imask_frame;
+static struct mh { uint32_t fn, pr; unsigned long long frame; uint32_t from; } mhist[8];
+static unsigned nmhist;
 void sh4_set_sr(SH4 *c, uint32_t v) {
     uint32_t old = c->sr;
+    if (((v >> 4) & 15) == 15 && ((old >> 4) & 15) != 15 && !(v & SR_BL)) {
+        imask_fn = depth ? shadow[depth - 1] : 0;
+        imask_caller = depth > 1 ? shadow[depth - 2] : 0;
+        imask_frame = hw_vblanks();
+        imask_pr = c->pr;
+        if (!nmhist || mhist[(nmhist - 1) % 8].pr != c->pr)
+            mhist[nmhist++ % 8] = (struct mh){imask_fn, c->pr, imask_frame, (old >> 4) & 15};
+    }
     c->t = v & 1; c->s = (v >> 1) & 1; c->q = (v >> 8) & 1; c->m = (v >> 9) & 1;
     c->sr = v & ~0x303u;
+    /* lowering IMASK or clearing BL lets a pending interrupt in at once: check at the next call or loop */
+    if ((((c->sr >> 4) & 15) < ((old >> 4) & 15)) || ((old & SR_BL) && !(c->sr & SR_BL))) g_next_event = 0;
     if ((old ^ c->sr) & SR_RB) {                      /* swap register banks */
         for (int i = 0; i < 8; i++) { uint32_t x = c->r[i]; c->r[i] = c->rbank[i]; c->rbank[i] = x; }
     }
@@ -330,10 +344,13 @@ static unsigned n_deferred;
 static int holly_level(uint32_t *intevt);
 static void irq_report(FILE *out, SH4 *c) {
     uint32_t evt = 0;
+    for (unsigned i = nmhist > 8 ? nmhist - 8 : 0; i < nmhist; i++)
+        fprintf(out, "  IMASK %u -> 15 in %08X (pr %08X), frame %llu\n", mhist[i % 8].from, mhist[i % 8].fn,
+                mhist[i % 8].pr, mhist[i % 8].frame);
     int level = holly_level(&evt);
     fprintf(out, "interrupts: last taken in frame %llu; now in_irq %d, SR.BL %d, IMASK %u, pending Holly level %d (INTEVT %03X); "
-            "ISTNRM %08X ISTEXT %08X\n", g_last_irq_frame, in_irq, !!(c->sr & SR_BL), (c->sr >> 4) & 15, level, evt,
-            hw_get(0x005F6900), hw_get(0x005F6904));
+            "ISTNRM %08X ISTEXT %08X; IMASK last set to 15 in %08X (called from %08X, pr %08X), frame %llu\n", g_last_irq_frame, in_irq, !!(c->sr & SR_BL), (c->sr >> 4) & 15, level, evt,
+            hw_get(0x005F6900), hw_get(0x005F6904), imask_fn, imask_caller, imask_pr, imask_frame);
 }
 
 void sh4_check_irq(SH4 *c) {
@@ -356,6 +373,7 @@ void sh4_check_irq(SH4 *c) {
     for (int hops = 0; c->pc != IRQ_RET; hops++) {
         if (hops == 64) { hle_note("interrupt %03X handler never returned (at %08X)", evt, c->pc); break; }
         if (hops == 0 && n_deferred++ < 8) hle_note("interrupt %03X handler continued at %08X before returning", evt, c->pc);
+        in_irq = 0;                 /* the rte left exception mode: this is ordinary code, interrupts may come */
         sh4_resume(c, c->pc);
     }
     c->pc = saved_pc;
