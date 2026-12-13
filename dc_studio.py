@@ -435,7 +435,7 @@ def run_gui():
                             "Open this game's Ghidra project in the full Ghidra window")
     extract_btn = GlowButton("📦  Extract all files", None, "#26c6da", "Copy every file off the disc into the project")
     folder_btn = GlowButton("📁  Project folder", None, "#9ccc65", "Open the project folder")
-    play_btn = GlowButton("▶  Play", "play", "#00e676", "Play the game (in Flycast until a native build exists)")
+    play_btn = GlowButton("▶  Play", "play", "#00e676", "Play the game (the native build once one exists, else Flycast)")
     for b in (play_btn, decomp_btn, ghidra_btn, extract_btn, folder_btn):
         actions.addWidget(b)
     actions.addStretch()

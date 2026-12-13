@@ -7,6 +7,7 @@ Writes everything under <project>/native/m1/ (never committed: Projects/ is igno
   disc.img, toc.txt      the high-density area as flat 2048-byte sectors (sparse), and the tracks
   gen/                   translated C (sh4c.py)
   game_m1                the executable;  m1_report.txt after a run
+  ../game                a launcher the studio's Play button uses (window, sound, no time limit)
 Code the run had to interpret is written to m1_misses.txt and merged into
 <project>/native/extra_entries.txt, so the next build translates it too.
 """
@@ -185,6 +186,13 @@ def main():
     if r.returncode:
         sys.exit("link failed:\n" + r.stderr[-4000:])
     print("  compiled and linked in %.1f s -> %s" % (time.time() - t0, exe))
+    if sdl_c and os.name != "nt":
+        # native/game: what the studio's Play button launches (with the disc path, which the build has already)
+        game = proj / "native" / "game"
+        game.write_text('#!/bin/sh\n# Dreamcast Studio: play the native build in a window, no time limit\n'
+                        'cd "$(dirname "$0")/m1" && M1_WINDOW=1 exec ./game_m1 . 0\n')
+        game.chmod(0o755)
+        print("  Play launcher -> %s" % game)
 
     if args.run:
         print("  running the boot for up to %d s ..." % args.run)

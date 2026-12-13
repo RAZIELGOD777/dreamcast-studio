@@ -164,6 +164,25 @@ Renderer debug aids:
 - `M1_PIXDBG=x,y`: every depth test and colour write at that pixel, on stderr.
 - `M1_CULLFLIP=1` flips the culling sign.
 
+## M4 status (2026-12-13): sound plays
+
+The AICA's 64 voices are now mixed to 44.1 kHz stereo (aica.c):
+- 16-bit and 8-bit PCM, 4-bit Yamaha ADPCM (format 2 restarts its decoder state at the loop start;
+  format 3 is a ring the driver keeps refilling, so it carries on), the noise generator;
+- envelopes (attack, decay 1/2 with the decay level, release, key rate scaling, LPSLNK), with the
+  real state and level reported through MONEG, so voices stay busy until their release ends;
+- TL, DISDL and DIPAN, MVOL and MONO. Linear interpolation between samples.
+- Not done: the effects DSP (a voice sent only to it plays dry instead), LFOs, the filter envelope,
+  CDDA/XA from the disc.
+
+Output: in the window, SDL audio, and the sound card paces the frames (it waits while more than
+about 60 ms is queued; Tab still fast-forwards); `M1_MUTE=1` turns it off. `M1_WAV=out.wav` writes
+everything mixed to a WAV file in any run. Army Men: title music, movie sound, menu sounds,
+mission music (ADPCM rings) and gunfire all play.
+
+The build now writes `Projects/<game>/native/game`, a launcher the studio's Play button uses in
+place of Flycast (window, sound, no time limit).
+
 ## M3/M4 decision (2026-12-13)
 
 M3 and M4 are written from scratch: our own PowerVR2 renderer and AICA mixer, so the repository stays

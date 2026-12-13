@@ -17,6 +17,7 @@
 #include "maple.h"
 #include "render.h"
 #include "display.h"
+#include "aica.h"
 #ifdef HAVE_SDL
 #include <SDL2/SDL.h>
 #endif
@@ -151,6 +152,35 @@ static SDL_Texture *tex;
 static int tex_w, tex_h;
 static SDL_GameController *pad;
 static uint64_t t_next;
+static SDL_AudioDeviceID audio;
+static unsigned long audio_dropped, audio_underruns;
+
+/* sound: the AICA mixes 44.1 kHz stereo; each frame's worth goes to SDL's queue, kept near 100 ms */
+static void audio_open(void) {
+    if (getenv("M1_MUTE")) return;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) { fprintf(stderr, "SDL audio: %s\n", SDL_GetError()); return; }
+    SDL_AudioSpec want = {0}, have;
+    want.freq = 44100; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024;
+    audio = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!audio) { fprintf(stderr, "SDL audio: %s\n", SDL_GetError()); return; }
+    aica_audio_enable(1);
+    SDL_PauseAudioDevice(audio, 0);
+}
+
+static void audio_push(int fast) {
+    static int16_t buf[8192 * 2];
+    int n;
+    while ((n = aica_audio_take(buf, 8192)) > 0) {
+        uint32_t queued = SDL_GetQueuedAudioSize(audio);
+        if (queued < 1024 * 4) {                  /* ran dry (or about to): prime with silence to ride out a slow frame */
+            static const int16_t quiet[2048 * 2];
+            if (!queued) audio_underruns++;
+            SDL_QueueAudio(audio, quiet, sizeof quiet);
+        }
+        if (fast || queued > 44100 * 4 / 4) { audio_dropped += (unsigned long)n; continue; }   /* over 250 ms */
+        SDL_QueueAudio(audio, buf, (uint32_t)n * 4);
+    }
+}
 
 static void window_open(void) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return; }
@@ -159,6 +189,7 @@ static void window_open(void) {
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
     SDL_RenderSetLogicalSize(ren, 640, 480);
     for (int i = 0; i < SDL_NumJoysticks(); i++) if (SDL_IsGameController(i)) { pad = SDL_GameControllerOpen(i); break; }
+    audio_open();
 }
 
 static void window_input(SH4 *c) {
@@ -217,6 +248,15 @@ static void window_present(void) {
     /* pace to 60 Hz unless Tab is held */
     const uint8_t *k = SDL_GetKeyboardState(NULL);
     uint64_t f = SDL_GetPerformanceFrequency(), now = SDL_GetPerformanceCounter();
+    if (audio) {
+        /* with sound on, the sound card is the clock: wait while more than about 60 ms is queued */
+        audio_push(k[SDL_SCANCODE_TAB]);
+        if (!k[SDL_SCANCODE_TAB]) {
+            uint64_t give_up = now + f / 10;
+            while (SDL_GetQueuedAudioSize(audio) > 44100 * 4 * 60 / 1000 && SDL_GetPerformanceCounter() < give_up) SDL_Delay(1);
+        }
+        return;
+    }
     if (!t_next || k[SDL_SCANCODE_TAB]) t_next = now;
     t_next += f / 60;
     if (now < t_next) SDL_Delay((uint32_t)((t_next - now) * 1000 / f));
@@ -257,6 +297,7 @@ void display_report(FILE *out) {
     fprintf(out, "display: %lu screenshots", n_shots);
 #ifdef HAVE_SDL
     fprintf(out, ", window %s", win ? "open" : "not used");
+    if (audio) fprintf(out, ", audio on (%lu frames dropped, %lu underruns)", audio_dropped, audio_underruns);
 #endif
     fprintf(out, "; FB_R_CTRL %08X FB_R_SOF1 %06X FB_R_SIZE %08X, FB_W_SOF1 %06X\n", hw_get(FB_R_CTRL), hw_get(FB_R_SOF1),
             hw_get(FB_R_SIZE), hw_get(0x005F8060));

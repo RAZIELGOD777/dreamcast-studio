@@ -1,4 +1,4 @@
-/* Dreamcast Studio native runtime: the AICA's ARM7 and its registers (no sound output yet). MIT licence.
+/* Dreamcast Studio native runtime: the AICA: its ARM7, registers and voices. MIT licence.
  * Written from the ARM architecture reference and public AICA register notes; no emulator code used.
  *
  * Every Katana game loads a sound driver into AICA RAM and releases the ARM7 from reset. The SH-4
@@ -9,10 +9,12 @@
  *     to the SH-4 (Holly's external interrupt bit 1), timers A/B/C on the 44.1 kHz sample clock;
  *   - time: the ARM runs at about 22.6 MHz of SH-4 virtual time and catches up whenever the SH-4
  *     touches AICA RAM or registers, and at every hardware event.
- * The 64 voices and the DSP (M4) will hang off the same sample clock. */
+ *   - the 64 voices (PCM, ADPCM, noise; envelopes, level, pan) mixed to 44.1 kHz stereo for the
+ *     window (SDL audio) and M1_WAV. The effects DSP is not run: a voice sent only to it plays dry. */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "sh4rt.h"
 #include "rt.h"
 #include "m1.h"
@@ -454,14 +456,55 @@ static void aica_raise(uint32_t bits) {
     update_sh4_irq();
 }
 
-/* ---- voices: only where each one is playing (the position and loop flags drivers watch) ---- */
+/* ---- voices ----------------------------------------------------------------------------------------
+ * Per channel (registers at ch*0x80):
+ *   +00 KYONEX 15, KYONB 14, SSCTL 10 (noise), LPCTL 9 (loop), PCMS 8-7 (16-bit, 8-bit, ADPCM, ADPCM
+ *       stream), SA bits 22-16 in 6-0;  +04 SA 15-0;  +08 LSA;  +0C LEA (sample numbers)
+ *   +10 D2R 15-11, D1R 10-6, AR 4-0;  +14 LPSLNK 14, KRS 13-10, DL 9-5, RR 4-0
+ *   +18 OCT 14-11 (signed), FNS 9-0;  +24 DISDL 11-8, DIPAN 4-0;  +28 TL 15-8, VOFF 6
+ *   +20 IMXL 7-4, ISEL 3-0 (the send to the effects DSP)
+ * The envelope counts attenuation from 0 (full) to 0x3FF (silent) in four states: attack, decay 1,
+ * decay 2, release. A voice keeps sounding after key off until its release reaches silence. */
 #define ARMRST_ 0
 #define MSLC 0x280C
 #define MONEG 0x2810
 #define MONCA 0x2814
-typedef struct { int on; uint64_t pos; uint32_t step; int looped; int eg; int sgc; } Voice;   /* pos: 10-bit fraction */
+#define MVOL_REG 0x2800
+enum { EG_ATTACK, EG_DECAY1, EG_DECAY2, EG_RELEASE };
+typedef struct {
+    int on;                 /* producing samples (keyed, or releasing) */
+    int keyed;
+    uint64_t pos;           /* sample position, 10-bit fraction */
+    uint32_t step;
+    int looped;             /* LP flag drivers read through MONEG */
+    int sgc;                /* envelope state */
+    float att;              /* envelope attenuation, 0..1023 */
+    /* ADPCM decoder: next sample to decode, the last two decoded, the step size; saved at the loop start */
+    uint32_t dec_idx; int dec_cur, dec_prev, dec_q;
+    int loop_saved, loop_cur, loop_prev, loop_q;
+    uint32_t noise;
+} Voice;
 static Voice voice[64];
-static unsigned long keyons;
+static unsigned long keyons, keyons_dry, keyons_fx_only;
+
+static float gain_att[1024];          /* envelope attenuation -> linear (0.09375 dB steps) */
+static float gain_tl[256];            /* total level -> linear (0.375 dB steps) */
+static float gain_send[16];           /* DISDL/EFSDL/MVOL -> linear (3 dB steps, 0 = off) */
+static float gain_pan[16];            /* DIPAN magnitude -> attenuation of one side (3 dB steps, 15 = off) */
+static float eg_rate[64];             /* attenuation units per sample, by effective rate */
+static int tables_done;
+
+static void make_tables(void) {
+    for (int i = 0; i < 1024; i++) gain_att[i] = i >= 1023 ? 0.0f : powf(10.0f, -(i * 0.09375f) / 20.0f);
+    for (int i = 0; i < 256; i++) gain_tl[i] = powf(10.0f, -(i * 0.375f) / 20.0f);
+    for (int i = 0; i < 16; i++) {
+        gain_send[i] = i ? powf(10.0f, -((15 - i) * 3.0f) / 20.0f) : 0.0f;
+        gain_pan[i] = i == 15 ? 0.0f : powf(10.0f, -(i * 3.0f) / 20.0f);
+    }
+    /* a full 96 dB decay takes about 8 ms at rate 60 and doubles every 4 rates below that */
+    for (int r = 0; r < 64; r++) eg_rate[r] = r < 2 ? 0.0f : 1023.0f / (0.008f * 44100.0f * powf(2.0f, (60 - r) / 4.0f));
+    tables_done = 1;
+}
 
 static void voice_pitch(int ch) {
     uint32_t r = R16(ch * 0x80 + 0x18);
@@ -471,45 +514,224 @@ static void voice_pitch(int ch) {
     voice[ch].step = oct >= 0 ? step << oct : step >> -oct;
 }
 
+static int eff_rate(int ch, int r) {
+    if (!r) return 0;
+    uint32_t r14 = R16(ch * 0x80 + 0x14), krs = (r14 >> 10) & 15;
+    int e = 2 * r;
+    if (krs != 15) {
+        int oct = (int)((R16(ch * 0x80 + 0x18) >> 11) & 15); if (oct & 8) oct -= 16;
+        int k = (int)krs + oct;
+        if (k > 0) e += k;
+    }
+    return e > 63 ? 63 : e;
+}
+
 static void key_on_off(void) {
     for (int ch = 0; ch < 64; ch++) {
-        uint32_t r0 = R16(ch * 0x80);
+        uint32_t b = ch * 0x80, r0 = R16(b);
         int want = (r0 >> 14) & 1;
         Voice *v = &voice[ch];
-        if (want && !v->on) {
-            v->on = 1; v->pos = 0; v->looped = 0; v->eg = 0; v->sgc = 0;
+        if (want && !v->keyed) {
+            v->on = 1; v->keyed = 1; v->pos = 0; v->looped = 0;
+            v->sgc = EG_ATTACK; v->att = 0x3FF;
+            if ((R16(b + 0x10) & 0x1F) == 0x1F) { v->att = 0; v->sgc = EG_DECAY1; }
+            v->dec_idx = 0; v->dec_cur = v->dec_prev = 0; v->dec_q = 0x7F; v->loop_saved = 0;
+            v->noise = 0x12345u + (uint32_t)ch;
             voice_pitch(ch);
             keyons++;
+            uint32_t disdl = (R16(b + 0x24) >> 8) & 15, imxl = (R16(b + 0x20) >> 4) & 15;
+            if (disdl) keyons_dry++; else if (imxl) keyons_fx_only++;
             if (alog && alog_left-- > 0)
-                fprintf(alog, "%llu key on  ch %d: SA %06X fmt %u loop %d LSA %04X LEA %04X pitch %04X step %u\n",
-                        (unsigned long long)samples, ch, ((r0 & 0x7F) << 16) | R16(ch * 0x80 + 4), (r0 >> 7) & 3,
-                        !!(r0 & 0x200), R16(ch * 0x80 + 8), R16(ch * 0x80 + 12), R16(ch * 0x80 + 0x18), v->step);
-        } else if (!want && v->on) {
-            v->on = 0; v->sgc = 3; v->eg = 0x1FFF;
+                fprintf(alog, "%llu key on  ch %d: SA %06X fmt %u loop %d LSA %04X LEA %04X pitch %04X step %u "
+                        "env %04X %04X TL %02X DISDL %u DIPAN %02X IMXL %u ISEL %u\n",
+                        (unsigned long long)samples, ch, ((r0 & 0x7F) << 16) | R16(b + 4), (r0 >> 7) & 3,
+                        !!(r0 & 0x200), R16(b + 8), R16(b + 12), R16(b + 0x18), v->step, R16(b + 0x10),
+                        R16(b + 0x14), R16(b + 0x28) >> 8, disdl, R16(b + 0x24) & 0x1F, imxl, R16(b + 0x20) & 15);
+        } else if (!want && v->keyed) {
+            v->keyed = 0;
+            if (v->on) v->sgc = EG_RELEASE;
             if (alog && alog_left-- > 0)
                 fprintf(alog, "%llu key off ch %d at %u\n", (unsigned long long)samples, ch, (unsigned)(v->pos >> 10));
         }
     }
 }
 
+static void envelope(int ch, Voice *v) {
+    uint32_t b = ch * 0x80, r10 = R16(b + 0x10), r14 = R16(b + 0x14);
+    switch (v->sgc) {
+    case EG_ATTACK: {
+        int r = eff_rate(ch, r10 & 0x1F);
+        if (r >= 62) v->att = 0;
+        else v->att -= eg_rate[r] * 8.0f * (1.0f + v->att / 128.0f);   /* attack: faster, curved */
+        int linked = (r14 >> 14) & 1;                                  /* LPSLNK: attack until the loop start */
+        if (v->att <= 0) { v->att = 0; if (!linked) v->sgc = EG_DECAY1; }
+        if (linked && (v->pos >> 10) >= R16(b + 8)) v->sgc = EG_DECAY1;
+        break;
+    }
+    case EG_DECAY1: {
+        v->att += eg_rate[eff_rate(ch, (r10 >> 6) & 0x1F)];
+        float dl = (float)(((r14 >> 5) & 0x1F) << 5);
+        if (v->att >= dl) v->sgc = EG_DECAY2;
+        break;
+    }
+    case EG_DECAY2: v->att += eg_rate[eff_rate(ch, (r10 >> 11) & 0x1F)]; break;
+    case EG_RELEASE: v->att += eg_rate[eff_rate(ch, r14 & 0x1F)]; break;
+    }
+    if (v->att >= 1023.0f) {
+        v->att = 1023.0f;
+        if (v->sgc == EG_RELEASE) v->on = 0;
+    }
+}
+
+/* Yamaha 4-bit ADPCM, as the AICA decodes it: low nibble first */
+static const int adpcm_scale[8] = {230, 230, 230, 230, 307, 409, 512, 614};
+static void adpcm_step(Voice *v, uint32_t sa) {
+    uint8_t byte = g_aram[(sa + (v->dec_idx >> 1)) & 0x1FFFFF];
+    int nib = (v->dec_idx & 1) ? byte >> 4 : byte & 15;
+    int d = ((nib & 7) * 2 + 1) * v->dec_q / 8;
+    int x = v->dec_cur + ((nib & 8) ? -d : d);
+    if (x > 32767) x = 32767;
+    if (x < -32768) x = -32768;
+    v->dec_prev = v->dec_cur; v->dec_cur = x;
+    int q = v->dec_q * adpcm_scale[nib & 7] >> 8;
+    v->dec_q = q < 0x7F ? 0x7F : q > 0x6000 ? 0x6000 : q;
+    v->dec_idx++;
+}
+
+static inline int pcm_at(uint32_t fmt, uint32_t sa, uint32_t i) {
+    if (fmt == 0) { uint32_t a = (sa + i * 2) & 0x1FFFFE; return (int16_t)(g_aram[a] | g_aram[a + 1] << 8); }
+    return (int8_t)g_aram[(sa + i) & 0x1FFFFF] * 256;
+}
+
+/* the current sample of a voice, interpolated */
+static float voice_sample(int ch, Voice *v) {
+    uint32_t b = ch * 0x80, r0 = R16(b), fmt = (r0 >> 7) & 3;
+    uint32_t sa = ((r0 & 0x7F) << 16) | R16(b + 4);
+    uint32_t idx = (uint32_t)(v->pos >> 10), frac = (uint32_t)(v->pos & 0x3FF);
+    if (r0 & 0x400) {                                 /* SSCTL: the noise generator */
+        v->noise = v->noise * 1103515245u + 12345u;
+        return (float)(int16_t)(v->noise >> 16);
+    }
+    if (fmt < 2) {
+        uint32_t lea = R16(b + 12), lsa = R16(b + 8), nx = idx + 1;
+        if (nx >= lea && lea) nx = (r0 & 0x200) ? lsa : idx;
+        int s0 = pcm_at(fmt, sa, idx), s1 = pcm_at(fmt, sa, nx);
+        return (float)s0 + (float)(s1 - s0) * (float)frac * (1.0f / 1024.0f);
+    }
+    uint32_t lsa = R16(b + 8);
+    while (v->dec_idx <= idx) {
+        if (v->dec_idx == lsa && !v->loop_saved) {
+            v->loop_saved = 1; v->loop_cur = v->dec_cur; v->loop_prev = v->dec_prev; v->loop_q = v->dec_q;
+        }
+        adpcm_step(v, sa);
+    }
+    /* one sample behind, so there is always a next sample to blend towards */
+    return (float)v->dec_prev + (float)(v->dec_cur - v->dec_prev) * (float)frac * (1.0f / 1024.0f);
+}
+
+static void voice_advance(int ch, Voice *v) {
+    uint32_t b = ch * 0x80, r0 = R16(b);
+    uint32_t lsa = R16(b + 0x08), lea = R16(b + 0x0C);
+    v->pos += v->step;
+    if ((v->pos >> 10) >= lea && lea) {
+        v->looped = 1;
+        if (r0 & 0x200) {                            /* LPCTL: loop */
+            uint32_t len = lea > lsa ? lea - lsa : 1;
+            v->pos = ((uint64_t)(lsa + ((v->pos >> 10) - lea) % len) << 10) | (v->pos & 0x3FF);
+            uint32_t fmt = (r0 >> 7) & 3;
+            if (fmt == 2 && v->loop_saved) {         /* ADPCM restarts from its state at the loop start */
+                v->dec_idx = lsa; v->dec_cur = v->loop_cur; v->dec_prev = v->loop_prev; v->dec_q = v->loop_q;
+            } else if (fmt >= 2) {                   /* the stream format carries on: a ring the driver refills */
+                v->dec_idx = v->dec_idx >= lea ? lsa + (v->dec_idx - lea) : lsa;
+            }
+        } else {
+            v->on = 0; v->keyed = (r0 >> 14) & 1; v->sgc = EG_RELEASE; v->att = 1023.0f;
+            v->pos = (uint64_t)lea << 10;
+            if (alog && alog_left-- > 0) fprintf(alog, "%llu ch %d reached its end\n", (unsigned long long)samples, ch);
+        }
+    }
+}
+
+/* ---- output: 44.1 kHz stereo, to a ring the window drains and/or to a WAV file (M1_WAV) ------------ */
+#define RING 32768
+static int16_t ring[RING * 2];
+static uint32_t ring_w, ring_r;
+static int audio_wanted;
+static FILE *wav;
+static uint32_t wav_frames;
+static double peak;
+
+void aica_audio_enable(int on) { audio_wanted = on; }
+
+int aica_audio_take(int16_t *out, int max) {
+    int n = 0;
+    while (ring_r != ring_w && n < max) {
+        out[n * 2] = ring[(ring_r % RING) * 2]; out[n * 2 + 1] = ring[(ring_r % RING) * 2 + 1];
+        ring_r++; n++;
+    }
+    return n;
+}
+
 static void voices_tick(void) {
+    float L = 0, R = 0;
+    int mixing = audio_wanted || wav;
     for (int ch = 0; ch < 64; ch++) {
         Voice *v = &voice[ch];
         if (!v->on) continue;
-        uint32_t base = ch * 0x80, r0 = R16(base);
-        uint32_t lsa = R16(base + 0x08), lea = R16(base + 0x0C);
-        v->pos += v->step;
-        if ((v->pos >> 10) >= lea && lea) {
-            v->looped = 1;
-            if (r0 & 0x200) {                            /* LPCTL: loop */
-                uint32_t len = lea > lsa ? lea - lsa : 1;
-                v->pos = ((uint64_t)(lsa + ((v->pos >> 10) - lea) % len) << 10) | (v->pos & 0x3FF);
-            } else {
-                v->on = 0; v->sgc = 3; v->eg = 0x1FFF; v->pos = (uint64_t)lea << 10;
-                if (alog && alog_left-- > 0) fprintf(alog, "%llu ch %d reached its end\n", (unsigned long long)samples, ch);
+        envelope(ch, v);
+        if (!v->on) continue;
+        if (mixing) {
+            uint32_t b = ch * 0x80, r24 = R16(b + 0x24), r28 = R16(b + 0x28);
+            uint32_t disdl = (r24 >> 8) & 15, pan = r24 & 0x1F;
+            if (!disdl) {                            /* sent only to the DSP: without it, play the send dry */
+                uint32_t imxl = (R16(b + 0x20) >> 4) & 15, isel = R16(b + 0x20) & 15;
+                uint32_t ef = R16(0x2000 + isel * 4);
+                disdl = imxl && ((ef >> 8) & 15) ? imxl : 0;
+                pan = ef & 0x1F;
+            }
+            if (disdl) {
+                float g = gain_send[disdl];
+                if (!(r28 & 0x40)) g *= gain_att[(int)v->att] * gain_tl[r28 >> 8];   /* VOFF bypasses both */
+                if (g > 0.00002f) {
+                    float x = voice_sample(ch, v) * g;
+                    float pl = 1, pr = 1, a = gain_pan[pan & 15];
+                    if (pan & 0x10) pl = a; else pr = a;
+                    L += x * pl; R += x * pr;
+                }
             }
         }
+        voice_advance(ch, v);
     }
+    if (!mixing) return;
+    uint32_t mv = R16(MVOL_REG) & 15;
+    float m = gain_send[mv];
+    L *= m; R *= m;
+    if (R16(MVOL_REG) & 0x8000) L = R = (L + R) * 0.5f;           /* MONO */
+    if (fabs(L) > peak) peak = fabs(L);
+    if (fabs(R) > peak) peak = fabs(R);
+    int l = L > 32767 ? 32767 : L < -32768 ? -32768 : (int)L;
+    int r = R > 32767 ? 32767 : R < -32768 ? -32768 : (int)R;
+    if (audio_wanted) {
+        if (ring_w - ring_r >= RING) ring_r++;        /* nobody drained: drop the oldest */
+        ring[(ring_w % RING) * 2] = (int16_t)l; ring[(ring_w % RING) * 2 + 1] = (int16_t)r;
+        ring_w++;
+    }
+    if (wav) {
+        int16_t f[2] = {(int16_t)l, (int16_t)r};
+        fwrite(f, 2, 2, wav);
+        wav_frames++;
+    }
+}
+
+static void wav_header(FILE *f, uint32_t frames) {
+    uint32_t data = frames * 4;
+    uint8_t h[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 2, 0,
+                     0x44, 0xAC, 0, 0, 0x10, 0xB1, 2, 0, 4, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0};
+    uint32_t riff = 36 + data;
+    for (int i = 0; i < 4; i++) { h[4 + i] = (uint8_t)(riff >> (8 * i)); h[40 + i] = (uint8_t)(data >> (8 * i)); }
+    fseek(f, 0, SEEK_SET);
+    fwrite(h, 1, 44, f);
+    fseek(f, 0, SEEK_END);
 }
 
 /* one 44.1 kHz sample: timers (each counts at 44.1 kHz >> prescale, interrupt on overflow) */
@@ -535,7 +757,8 @@ static uint32_t aica_reg_read(uint32_t off, int from_arm) {
     case INTREQ: return R16(INTREQ);
     case MONEG: {                                       /* LP, SGC, EG of the channel MSLC selects */
         Voice *v = &voice[(R16(MSLC) >> 8) & 63];
-        uint32_t r = (v->looped ? 0x8000u : 0) | ((uint32_t)v->sgc << 13) | (v->eg & 0x1FFF);
+        uint32_t att = (uint32_t)v->att, eg = att >= 1023 ? 0x1FFF : att << 3;
+        uint32_t r = (v->looped ? 0x8000u : 0) | ((uint32_t)v->sgc << 13) | eg;
         v->looped = 0;                                  /* LP clears when read */
         return r;
     }
@@ -644,6 +867,14 @@ void aica_init(void) {
         if (alog) setvbuf(alog, NULL, _IOLBF, 0);
         if (getenv("M1_ARMBP")) armbp = (uint32_t)strtoul(getenv("M1_ARMBP"), NULL, 16);
     }
+    if (!tables_done) make_tables();
+    if (getenv("M1_WAV")) {
+        extern char g_dir[];
+        char path[1200];
+        snprintf(path, sizeof path, "%s/%s", g_dir, getenv("M1_WAV"));
+        wav = fopen(path, "wb");
+        if (wav) wav_header(wav, 0);
+    }
     W16(ARMRST, 1);
     arm_reset = 1;
     arm_do_reset();
@@ -654,6 +885,9 @@ void aica_report(FILE *out) {
             "%llu samples, %lu key-ons; SH-4 -> ARM commands %lu, ARM -> SH-4 interrupts %lu\n",
             arm_reset ? "held in reset" : "running", arm.instrs, arm.r[15], arm.cpsr & 0x1F, arm.fiqs, arm.swis,
             arm.undefs, (unsigned long long)samples, keyons, arm_cmds, sh4_irqs);
+    fprintf(out, "  key-ons with a direct level %lu, sent only to the DSP %lu; MVOL %04X; output peak %.0f%s\n",
+            keyons_dry, keyons_fx_only, R16(MVOL_REG), peak, wav ? ", written to the WAV file" : "");
+    if (wav) { wav_header(wav, wav_frames); fflush(wav); }
     fprintf(out, "  SCIEB %04X SCIPD %04X MCIEB %04X MCIPD %04X TIMA %04X TIMB %04X TIMC %04X\n",
             R16(SCIEB), R16(SCIPD), R16(MCIEB), R16(MCIPD), R16(TIMA), R16(TIMB), R16(TIMC));
     for (int ch = 0; ch < 64; ch++) {
@@ -663,5 +897,6 @@ void aica_report(FILE *out) {
                 ch, voice[ch].on ? "playing" : "stopped", !!(r0 & 0x4000), (r0 >> 7) & 3, !!(r0 & 0x200),
                 ((r0 & 0x7F) << 16) | R16(b + 4), R16(b + 8), R16(b + 12), R16(b + 0x18),
                 (unsigned)(voice[ch].pos >> 10), voice[ch].step);
+        (void)0;
     }
 }
