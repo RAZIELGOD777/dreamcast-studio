@@ -160,6 +160,7 @@ def project_state(proj):
         "cpp": (proj / "export" / "cpp" / "include" / "game.h").is_file(),
         "rust": (proj / "export" / "rust" / "Cargo.toml").is_file(),
         "built": (proj / "build").is_dir() and any((proj / "build").glob("*/report.txt")),
+        "native": (proj / "native" / ("game.exe" if WINDOWS else "game")).is_file(),
     }
 
 
@@ -418,7 +419,8 @@ def run_gui():
     meta = QLabel("Import a Dreamcast disc to begin."); meta.setObjectName("meta"); meta.setWordWrap(True)
     steps_row = QHBoxLayout(); steps = {}
     for key, label in (("imported", "① Imported"), ("analysed", "② Ghidra analysis"), ("exported", "③ C exported"),
-                       ("extracted", "④ Files"), ("cpp", "⑤ C++"), ("rust", "⑥ Rust"), ("built", "⑦ Built")):
+                       ("extracted", "④ Files"), ("cpp", "⑤ C++"), ("rust", "⑥ Rust"), ("built", "⑦ Built"),
+                       ("native", "⑧ Native PC build")):
         s = QLabel(label); s.setObjectName("stepOff"); steps[key] = s; steps_row.addWidget(s)
     steps_row.addStretch()
     actions = QHBoxLayout()
@@ -429,7 +431,10 @@ def run_gui():
     extract_btn = GlowButton("📦  Extract all files", None, "#26c6da", "Copy every file off the disc into the project")
     folder_btn = GlowButton("📁  Project folder", None, "#9ccc65", "Open the project folder")
     play_btn = GlowButton("▶  Play", "play", "#00e676", "Play the native build of the game")
-    for b in (play_btn, decomp_btn, ghidra_btn, extract_btn, folder_btn):
+    native_btn = GlowButton("🎮  Build native PC game", "primary", "#00e676",
+                            "Recompile the decompiled game into a program for this PC (graphics, sound, saves); "
+                            "then Play runs it")
+    for b in (play_btn, native_btn, decomp_btn, ghidra_btn, extract_btn, folder_btn):
         actions.addWidget(b)
     actions.addStretch()
     # second row: build and convert
@@ -539,9 +544,13 @@ def run_gui():
         extract_btn.setEnabled(not busy)
         folder_btn.setEnabled(True)
         native = play_cmd(proj, info["disc"])[0]
-        play_btn.setEnabled(bool(native) and Path(info["disc"]).exists())
+        play_btn.setEnabled(bool(native) and Path(info["disc"]).exists() and not cur.get("native_proc"))
         play_btn.setToolTip("Play %s (native build)" % info["title"] if native else
-                            "No native build yet: python3 native/build_native.py %s" % proj)
+                            "No native build yet: press Build native PC game")
+        native_btn.setEnabled(st["exported"] and not busy and not cur.get("native_proc") and Path(info["disc"]).exists())
+        native_btn.setText("🎮  Rebuild native PC game" if native else "🎮  Build native PC game")
+        native_btn.setToolTip("Recompile the decompiled game into a program for this PC; then Play runs it" if
+                              st["exported"] else "Decompile with Ghidra first: the native build starts from its C export")
         can = st["exported"] and not busy and not cur.get("busy")
         for b in (lin_btn, win_btn, cpp_btn, rust_btn):
             b.setEnabled(can)
@@ -765,6 +774,46 @@ def run_gui():
         proc.finished.connect(finished)
         proc.start(cmd[0], cmd[1:])
 
+    def build_native():
+        """Run native/build_native.py on this game: SH-4 code to C, compiled with the runtime, disc exported."""
+        proj = cur["proj"]
+        if not proj or cur.get("native_proc"):
+            return
+        (proj / "logs").mkdir(exist_ok=True)
+        logf = open(proj / "logs" / "native.log", "w")
+        proc = QProcess(win)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        from PySide6.QtCore import QProcessEnvironment
+        penv = QProcessEnvironment()
+        for k, v in dc_build.host_env().items():
+            penv.insert(k, v)
+        proc.setProcessEnvironment(penv)
+        cmd = [sys.executable, "-u", str(HERE / "native" / "build_native.py"), str(proj)]
+        logv.clear(); log("$ " + " ".join(cmd)); tabs.setCurrentWidget(logv)
+        cur["native_proc"] = proc
+        set_steps(project_state(proj), running="native")
+        native_btn.setEnabled(False); play_btn.setEnabled(False)
+        prog.setVisible(True); prog.setMaximum(0); prog.setFormat("Building the native PC game …")
+
+        def out():
+            t = bytes(proc.readAll()).decode(errors="replace")
+            logf.write(t); logf.flush()
+            for l in t.replace("\r", "\n").splitlines():
+                if l.strip():
+                    log(l.rstrip())
+
+        def finished(code_, _status):
+            out(); logf.close()
+            cur["native_proc"] = None; prog.setVisible(False); prog.setFormat("%p%")
+            if code_ == 0 and project_state(proj)["native"]:
+                log("Done: the native PC game is built. Press ▶ Play to run it.")
+            else:
+                log("The native build stopped with exit code %d. The full log is in %s" % (code_, proj / "logs" / "native.log"))
+            show_project(proj)
+        proc.readyRead.connect(out)
+        proc.finished.connect(finished)
+        proc.start(cmd[0], cmd[1:])
+
     def open_ghidra():
         proj = cur["proj"]
         gpr = proj / "ghidra" / "game.gpr"
@@ -792,12 +841,13 @@ def run_gui():
     cpp_btn.clicked.connect(lambda: convert("cpp"))
     rust_btn.clicked.connect(lambda: convert("rust"))
     extract_btn.clicked.connect(extract_all)
+    native_btn.clicked.connect(build_native)
     def play():
         proj, info = cur["proj"], cur["info"]
         cmd, how = play_cmd(proj, info["disc"])
         if not cmd:
-            QMessageBox.information(win, "Dreamcast Studio", "This game has no native build yet:\n"
-                                    "python3 native/build_native.py %s" % proj)
+            QMessageBox.information(win, "Dreamcast Studio", "This game has no native build yet: "
+                                    "press Build native PC game first.")
             return
         subprocess.Popen(cmd, start_new_session=True, env=dc_build.host_env(),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
