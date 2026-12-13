@@ -195,6 +195,26 @@ The build now writes `Projects/<game>/native/game`, a launcher the studio's Play
 (window, sound, no time limit). The studio no longer launches Flycast at all; a game without a
 native build cannot be played from it yet.
 
+## Sonic Adventure 2 (2026-12-13): second game
+
+Built from the studio's export with no game-specific work: 3,418 functions, 11 s. It boots, plays
+the SEGA logo and title, runs its attract-mode demo (City Escape, full 3D), and with Start goes to
+the save-file screen (memory card read, a save created) and Story Select, at about 2-3x real time
+headless. Its sound driver runs (music streams, menu sounds, a 96-step DSP program).
+
+Fixed for it: FLASHROM PROG/DELETE were ignored, and SA2 retried its settings write for ever at
+the save screen. They now work like flash (writes clear bits, delete erases a partition) and the
+flash is kept in `flash.bin`.
+
+Open: music that should loop stops at the end of its file (the menu theme, TITLE.ADX: the game
+never asks for the loop start again; something in how disc requests complete). The DSP's output is
+very quiet (worth checking against a reverb game). Code it loads at 8C500000 runs through the
+interpreter.
+
+Debug aids added: `M1_GDLOG=1` writes every disc read with its frame to `gdlog.txt`;
+`M1_VOICEDBG=<sample>` prints the voices behind the first loud samples after it; `M1_NODSP=1`;
+the report lists each voice's level, pan, DSP send and envelope, and the DSP output levels.
+
 ## M3/M4 decision (2026-12-13)
 
 M3 and M4 are written from scratch: our own PowerVR2 renderer and AICA mixer, so the repository stays

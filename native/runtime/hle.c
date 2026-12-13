@@ -19,7 +19,8 @@ typedef struct { int num; uint32_t lba, sectors; int data; } Track;
 static Track tracks[100];
 static int ntracks;
 static char g_disc_dir[1100];
-static void cd_debug_play(void);         /* where disc.img and the audio tracks are */
+static void cd_debug_play(void);
+static void flash_load(void);         /* where disc.img and the audio tracks are */
 
 /* ---- notes for the report ---------------------------------------------------------------------- */
 #define NOTES 400
@@ -58,6 +59,7 @@ void hle_init(const char *dir) {
         }
         fclose(f);
     }
+    flash_load();
 }
 
 static void cd_play(uint32_t start, uint32_t end, uint32_t repeat);
@@ -69,6 +71,21 @@ static void cd_debug_play(void) {
     for (int k = 0; k < ntracks; k++)
         if (tracks[k].num == atoi(e) && !tracks[k].data)
             cd_play(tracks[k].lba + 150, tracks[k].lba + tracks[k].sectors + 150, 15);
+}
+
+/* the flash's settings and saves, kept between runs in flash.bin */
+static void flash_save(void) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/flash.bin", g_disc_dir);
+    FILE *f = fopen(p, "wb");
+    if (f) { fwrite(hw_flash(), 1, 128 << 10, f); fclose(f); }
+}
+
+static void flash_load(void) {
+    char p[1200];
+    snprintf(p, sizeof p, "%s/flash.bin", g_disc_dir);
+    FILE *f = fopen(p, "rb");
+    if (f) { if (fread(hw_flash(), 1, 128 << 10, f) != 128 << 10) hle_note("flash.bin is short"); fclose(f); }
 }
 
 void hle_install_vectors(void) {
@@ -219,7 +236,12 @@ static uint32_t gd_cmd(SH4 *c, uint32_t cmd, uint32_t par) {
         uint32_t fad = rd32(c, par), n = rd32(c, par + 4), dst = rd32(c, par + 8);
         if (read_sectors(c, fad, n, dst) == 0) last_bytes = n * 2048;
         else hle_note("GD read outside the high-density area: FAD %u, %u sectors", fad, n);
-        if (getenv("M1_GDLOG")) hle_note("GD read FAD %u (LBA %u) x%u -> %08X", fad, fad - 150, n, dst);
+        if (getenv("M1_GDLOG")) {                      /* M1_GDLOG: every read, with its frame, to gdlog.txt */
+            static FILE *gl;
+            if (!gl) { char p[1200]; snprintf(p, sizeof p, "%s/gdlog.txt", g_disc_dir); gl = fopen(p, "w"); }
+            if (gl) fprintf(gl, "frame %llu: cmd %u FAD %u (LBA %u) x%u -> %08X\n",
+                            (unsigned long long)hw_vblanks(), cmd, fad, fad - 150, n, dst), fflush(gl);
+        }
         break;
     }
     case 18: toc(c, 0, rd32(c, par + 4)); break;           /* GETTOC */
@@ -271,7 +293,11 @@ static void gdrom(SH4 *c) {
         uint32_t st = R(5);
         wr32(c, st, 0); wr32(c, st + 4, 0); wr32(c, st + 8, last_bytes); wr32(c, st + 12, 0);
         if (R(4) == last_req && req_done) { R(0) = 2; req_done = 0; }   /* completed */
-        else R(0) = 0;                                                 /* no active request */
+        else {
+            R(0) = 0;                                                  /* no active request */
+            if (getenv("M1_GDLOG")) hle_note("GET_CMD_STAT %u -> 0 (last request %u, done %d) at frame %llu",
+                                             R(4), last_req, req_done, (unsigned long long)hw_vblanks());
+        }
         break;
     }
     case 2: R(0) = 0; break;                                  /* EXEC_SERVER */
@@ -318,7 +344,18 @@ void hle_syscall(SH4 *c, uint32_t addr) {
             uint8_t *fl = hw_flash();
             for (uint32_t i = 0; i < R(6); i++) wr8(c, R(5) + i, fl[(R(4) + i) & 0x1FFFF]);
             R(0) = 0;
-        } else { R(0) = 0; hle_note("FLASHROM r7=%u (write/delete) ignored", R(7)); }
+        } else if (R(7) == 2) {                               /* PROG(offset, src, size): bits only clear */
+            uint8_t *fl = hw_flash();
+            for (uint32_t i = 0; i < R(6); i++) fl[(R(4) + i) & 0x1FFFF] &= (uint8_t)rd8(c, R(5) + i);
+            R(0) = R(6);                                      /* bytes written */
+            flash_save();
+        } else if (R(7) == 3) {                               /* DELETE(offset): the partition back to 0xFF */
+            uint8_t *fl = hw_flash();
+            R(0) = 0xFFFFFFFFu;
+            for (int k = 0; k < 5; k++)
+                if (R(4) == part[k][0]) { memset(fl + part[k][0], 0xFF, part[k][1]); R(0) = 0; break; }
+            flash_save();
+        } else { R(0) = 0xFFFFFFFFu; hle_note("FLASHROM r7=%u not handled", R(7)); }
         break;
     }
     case 0xBC:                                                /* GD-ROM (r6 = 0) and misc (r6 = -1) */

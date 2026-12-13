@@ -802,6 +802,8 @@ static void dsp_run(void) {
 
 static void voices_tick(void) {
     float L = 0, R = 0;
+    int contrib_ch[8], n_contrib = 0;
+    float contrib_x[8];
     int mixing = audio_wanted || wav;
     for (int ch = 0; ch < 64; ch++) {
         Voice *v = &voice[ch];
@@ -815,6 +817,7 @@ static void voices_tick(void) {
                 float g = (r28 & 0x40) ? 1.0f : gain_att[(int)v->att] * gain_tl[r28 >> 8];   /* VOFF bypasses both */
                 if (g > 0.00002f) {
                     float x = voice_sample(ch, v) * g;
+                    if (n_contrib < 8) { contrib_ch[n_contrib] = ch; contrib_x[n_contrib++] = x; }
                     if (disdl) {
                         float pl = 1, pr = 1, a = gain_pan[pan & 15], d = x * gain_send[disdl];
                         if (pan & 0x10) pl = a; else pr = a;
@@ -845,7 +848,9 @@ static void voices_tick(void) {
         if (pan & 0x10) pl = a; else pr = a;
         L += x * pl; R += x * pr;
     }
-    if (d_last >= 0 || d_dirty) {
+    static int no_dsp = -1;                          /* M1_NODSP=1: leave the effects DSP out (debugging) */
+    if (no_dsp < 0) no_dsp = getenv("M1_NODSP") != NULL;
+    if (!no_dsp && (d_last >= 0 || d_dirty)) {
         dsp_run();
         for (int i = 0; i < 16; i++) {
             if (!d_efreg[i]) continue;
@@ -854,6 +859,24 @@ static void voices_tick(void) {
             float x = (float)d_efreg[i] * gain_send[lvl], pl = 1, pr = 1, a = gain_pan[pan & 15];
             if (pan & 0x10) pl = a; else pr = a;
             L += x * pl; R += x * pr;
+        }
+    }
+    {
+        static long long dbg = -2;
+        if (dbg == -2) dbg = getenv("M1_VOICEDBG") ? atoll(getenv("M1_VOICEDBG")) : -1;
+        static int shown;                            /* M1_VOICEDBG=<sample>: the first loud samples after it */
+        if (dbg >= 0 && (long long)samples >= dbg && shown < 4 && fabsf(L) + fabsf(R) > 2000) {
+            shown++;
+            fprintf(stderr, "sample %llu: mix L %.0f R %.0f cd %d %d efreg0 %d efreg1 %d MVOL %04X; voices:",
+                    (unsigned long long)samples, L, R, cd[0], cd[1], d_efreg[0], d_efreg[1], R16(MVOL_REG));
+            for (int k = 0; k < n_contrib; k++) {
+                int ch = contrib_ch[k]; Voice *v = &voice[ch]; uint32_t b = ch * 0x80;
+                fprintf(stderr, " [ch %d x %.0f on %d keyed %d sgc %d att %.0f fmt %u SA %06X pos %u LSA %04X LEA %04X loop %d]",
+                        ch, contrib_x[k], v->on, v->keyed, v->sgc, v->att, (R16(b) >> 7) & 3,
+                        ((R16(b) & 0x7F) << 16) | R16(b + 4), (unsigned)(v->pos >> 10), R16(b + 8), R16(b + 12),
+                        !!(R16(b) & 0x200));
+            }
+            fprintf(stderr, "\n");
         }
     }
     uint32_t mv = R16(MVOL_REG) & 15;
@@ -922,7 +945,7 @@ static uint32_t aica_reg_read(uint32_t off, int from_arm) {
 
 static void aica_reg_write(uint32_t off, uint32_t v, int size, int from_arm) {
     off &= 0x7FFF;
-    if (alog && alog_left > 0 && ((off < 0x2000 && (off & 0x7F) < 2) || (off >= 0x2800 && off < 0x2E00 && off != MSLC))) {
+    if (alog && alog_left > 0 && ((off < 0x2000 && (off & 0x7F) < 2) || (off >= 0x2800 && off < 0x2E00 && (off & ~1u) != MSLC && off != INTCLR && off != SCIRE && off != TIMA))) {
         alog_left--;
         fprintf(alog, "%llu %s W%d %04X = %04X%s\n", (unsigned long long)samples, from_arm ? "ARM" : "SH4", size * 8, off, v,
                 off < 0x2000 ? (off & 1 ? " (channel, high byte)" : " (channel)") : "");
@@ -1045,7 +1068,9 @@ void aica_report(FILE *out) {
             "%llu samples, %lu key-ons, DSP %d steps (ran %lu samples); SH-4 -> ARM commands %lu, ARM -> SH-4 interrupts %lu\n",
             arm_reset ? "held in reset" : "running", arm.instrs, arm.r[15], arm.cpsr & 0x1F, arm.fiqs, arm.swis,
             arm.undefs, (unsigned long long)samples, keyons, d_last + 1, dsp_samples, arm_cmds, sh4_irqs);
-    fprintf(out, "  CD inputs: EFSDL/EFPAN 16 %04X, 17 %04X\n", R16(0x2040), R16(0x2044));
+    fprintf(out, "  DSP outputs EFSDL/EFPAN:");
+    for (int i = 0; i < 18; i++) fprintf(out, " %04X", R16(0x2000 + i * 4));
+    fprintf(out, " (16, 17: CD)\n");
     fprintf(out, "  key-ons with a direct level %lu, sent only to the DSP %lu; MVOL %04X; output peak %.0f%s\n",
             keyons_dry, keyons_fx_only, R16(MVOL_REG), peak, wav ? ", written to the WAV file" : "");
     if (wav) { wav_header(wav, wav_frames); fflush(wav); }
@@ -1054,10 +1079,14 @@ void aica_report(FILE *out) {
     for (int ch = 0; ch < 64; ch++) {
         uint32_t b = ch * 0x80, r0 = R16(b);
         if (!voice[ch].on && !(r0 & 0x4000)) continue;
-        fprintf(out, "  voice %2d: %s keyon=%d fmt=%u loop=%d SA %06X LSA %04X LEA %04X pitch %04X pos %u (step %u)\n",
+        fprintf(out, "  voice %2d: %s keyon=%d fmt=%u loop=%d SA %06X LSA %04X LEA %04X pitch %04X pos %u (step %u) "
+                "TL %02X DISDL %u DIPAN %02X IMXL %u ISEL %u env %s %.0f VOFF %d\n",
                 ch, voice[ch].on ? "playing" : "stopped", !!(r0 & 0x4000), (r0 >> 7) & 3, !!(r0 & 0x200),
                 ((r0 & 0x7F) << 16) | R16(b + 4), R16(b + 8), R16(b + 12), R16(b + 0x18),
-                (unsigned)(voice[ch].pos >> 10), voice[ch].step);
+                (unsigned)(voice[ch].pos >> 10), voice[ch].step, R16(b + 0x28) >> 8, (R16(b + 0x24) >> 8) & 15,
+                R16(b + 0x24) & 0x1F, (R16(b + 0x20) >> 4) & 15, R16(b + 0x20) & 15,
+                (const char *[]){"attack", "decay1", "decay2", "release"}[voice[ch].sgc], voice[ch].att,
+                !!(R16(b + 0x28) & 0x40));
         (void)0;
     }
 }
