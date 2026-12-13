@@ -486,6 +486,8 @@ typedef struct {
 } Voice;
 static Voice voice[64];
 static unsigned long keyons, keyons_dry, keyons_fx_only;
+static uint32_t sh4_pc, sh4_pr;
+static SH4 *sh4_cpu;           /* where the last SH-4 register write came from (for the log) */
 
 static float gain_att[1024];          /* envelope attenuation -> linear (0.09375 dB steps) */
 static float gain_tl[256];            /* total level -> linear (0.375 dB steps) */
@@ -543,15 +545,20 @@ static void key_on_off(void) {
             if (disdl) keyons_dry++; else if (imxl) keyons_fx_only++;
             if (alog && alog_left-- > 0)
                 fprintf(alog, "%llu key on  ch %d: SA %06X fmt %u loop %d LSA %04X LEA %04X pitch %04X step %u "
-                        "env %04X %04X TL %02X DISDL %u DIPAN %02X IMXL %u ISEL %u\n",
+                        "env %04X %04X TL %02X DISDL %u DIPAN %02X IMXL %u ISEL %u (SH-4 pc %08X pr %08X)\n",
                         (unsigned long long)samples, ch, ((r0 & 0x7F) << 16) | R16(b + 4), (r0 >> 7) & 3,
                         !!(r0 & 0x200), R16(b + 8), R16(b + 12), R16(b + 0x18), v->step, R16(b + 0x10),
-                        R16(b + 0x14), R16(b + 0x28) >> 8, disdl, R16(b + 0x24) & 0x1F, imxl, R16(b + 0x20) & 15);
+                        R16(b + 0x14), R16(b + 0x28) >> 8, disdl, R16(b + 0x24) & 0x1F, imxl, R16(b + 0x20) & 15, sh4_pc, sh4_pr);
         } else if (!want && v->keyed) {
             v->keyed = 0;
             if (v->on) v->sgc = EG_RELEASE;
             if (alog && alog_left-- > 0)
-                fprintf(alog, "%llu key off ch %d at %u\n", (unsigned long long)samples, ch, (unsigned)(v->pos >> 10));
+                fprintf(alog, "%llu key off ch %d at %u (SH-4 pc %08X pr %08X)\n", (unsigned long long)samples, ch,
+                        (unsigned)(v->pos >> 10), sh4_pc, sh4_pr);
+            static int stop_ch = -2;                 /* M1_KEYOFF_STOP=<ch>: stop the run there, for its call stack */
+            if (stop_ch == -2) stop_ch = getenv("M1_KEYOFF_STOP") ? atoi(getenv("M1_KEYOFF_STOP")) : -1;
+            if (ch == stop_ch && sh4_cpu && samples > 44100 * 30)
+                m1_stop(sh4_cpu, "M1_KEYOFF_STOP: the watched channel was keyed off", sh4_pc);
         }
     }
 }
@@ -1038,6 +1045,7 @@ uint32_t aica_sh4_read(SH4 *c, uint32_t off, int size) {
 
 void aica_sh4_write(SH4 *c, uint32_t off, uint32_t v, int size) {
     aica_sync(c);
+    sh4_pc = c->pc; sh4_pr = c->pr; sh4_cpu = c;
     aica_reg_write(off, v, size, 0);
 }
 

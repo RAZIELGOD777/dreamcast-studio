@@ -284,7 +284,37 @@ static uint32_t gd_cmd(SH4 *c, uint32_t cmd, uint32_t par) {
     return last_req;
 }
 
+/* M1_GDTRACE=<from>,<to>: every GD-ROM call in those frames, with arguments and results, to gdtrace.txt */
+static FILE *gd_trace_file(void) {
+    static int init; static FILE *f; static unsigned long long lo, hi;
+    if (!init) {
+        init = 1;
+        const char *e = getenv("M1_GDTRACE");
+        if (e && sscanf(e, "%llu,%llu", &lo, &hi) == 2) {
+            char p[1200]; snprintf(p, sizeof p, "%s/gdtrace.txt", g_disc_dir); f = fopen(p, "w");
+        }
+    }
+    unsigned long long fr = hw_vblanks();
+    return f && fr >= lo && fr <= hi ? f : NULL;
+}
+
+static void gdrom_traced(SH4 *c);
 static void gdrom(SH4 *c) {
+    FILE *t = gd_trace_file();
+    uint32_t fn = R(7), a4 = R(4), a5 = R(5);
+    uint32_t p[3] = {0, 0, 0};
+    if (t && fn == 0) for (int i = 0; i < 3; i++) p[i] = rd32(c, a5 + i * 4);
+    gdrom_traced(c);
+    if (!t) return;
+    fprintf(t, "frame %llu pc %08X pr %08X: fn %u r4 %08X r5 %08X -> %08X", (unsigned long long)hw_vblanks(), c->pc,
+            c->pr, fn, a4, a5, R(0));
+    if (fn == 0) fprintf(t, "  (cmd %u params %08X %08X %08X)", a4, p[0], p[1], p[2]);
+    if (fn == 1) fprintf(t, "  (status %08X %08X %08X %08X)", rd32(c, a5), rd32(c, a5 + 4), rd32(c, a5 + 8), rd32(c, a5 + 12));
+    if (fn == 4) fprintf(t, "  (drive %08X %08X)", rd32(c, a4), rd32(c, a4 + 4));
+    fprintf(t, "\n");
+    fflush(t);
+}
+static void gdrom_traced(SH4 *c) {
     uint32_t fn = R(7);
     if (fn < 32) n_sys[3][fn]++;
     switch (fn) {

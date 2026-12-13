@@ -191,7 +191,9 @@ about 60 ms is queued; Tab still fast-forwards); `M1_MUTE=1` turns it off. `M1_W
 everything mixed to a WAV file in any run. Army Men: title music, movie sound, menu sounds,
 mission music (ADPCM rings) and gunfire all play.
 
-The build now writes `Projects/<game>/native/game`, a launcher the studio's Play button uses in
+The studio compares each native build with the runtime and translator sources: when they are newer
+the button reads "Update native PC game" and Play rebuilds before it launches, so fixes reach every
+game. The build now writes `Projects/<game>/native/game`, a launcher the studio's Play button uses in
 (window, sound, no time limit). The studio no longer launches Flycast at all; a game without a
 native build cannot be played from it yet.
 
@@ -206,12 +208,13 @@ Fixed for it: FLASHROM PROG/DELETE were ignored, and SA2 retried its settings wr
 the save screen. They now work like flash (writes clear bits, delete erases a partition) and the
 flash is kept in `flash.bin`.
 
-Open: music that should loop stops at the end of its file (the menu theme, TITLE.ADX: the game
-never asks for the loop start again; something in how disc requests complete). The DSP's output is
-very quiet (worth checking against a reverb game). Code it loads at 8C500000 runs through the
-interpreter.
+Music: the title theme (TITLE.ADX, 20.9 s, no loop data in its header) plays once and the game then
+stops it, by design; the main menu theme (ADVSNG_2.ADX) streams and loops (checked for 75 s). Open:
+the DSP's output is very quiet (worth checking against a reverb game); code it loads at 8C500000
+runs through the interpreter.
 
-Debug aids added: `M1_GDLOG=1` writes every disc read with its frame to `gdlog.txt`;
+Debug aids added: `M1_GDTRACE=<from>,<to>` (every GD-ROM call in those frames, to `gdtrace.txt`);
+`M1_KEYOFF_STOP=<ch>` (stop when a channel is keyed off, for the call stack); `M1_GDLOG=1` writes every disc read with its frame to `gdlog.txt`;
 `M1_VOICEDBG=<sample>` prints the voices behind the first loud samples after it; `M1_NODSP=1`;
 the report lists each voice's level, pan, DSP send and envelope, and the DSP output levels.
 

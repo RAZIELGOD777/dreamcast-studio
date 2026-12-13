@@ -130,6 +130,16 @@ def play_cmd(proj, disc):
     return None, None
 
 
+def native_stale(proj):
+    """True when the native build predates the runtime or translator: fixes made since need a rebuild."""
+    exe = proj / "native" / "m1" / ("game_m1.exe" if WINDOWS else "game_m1")
+    if not exe.is_file():
+        return False
+    built = exe.stat().st_mtime
+    src = [p for p in (HERE / "native" / "runtime").glob("*.[ch]")] + list((HERE / "native").glob("*.py"))
+    return any(p.stat().st_mtime > built for p in src)
+
+
 def reexport_cmd(proj):
     """Run only the C export again on an analysed project (adds globals and types for building)."""
     info = json.loads((proj / "project.json").read_text())
@@ -548,7 +558,12 @@ def run_gui():
         play_btn.setToolTip("Play %s (native build)" % info["title"] if native else
                             "No native build yet: press Build native PC game")
         native_btn.setEnabled(st["exported"] and not busy and not cur.get("native_proc") and Path(info["disc"]).exists())
-        native_btn.setText("🎮  Rebuild native PC game" if native else "🎮  Build native PC game")
+        stale = bool(native) and native_stale(proj)
+        native_btn.setText("🎮  Update native PC game" if stale else "🎮  Rebuild native PC game" if native
+                           else "🎮  Build native PC game")
+        if stale:
+            play_btn.setToolTip("Play %s: the runtime has fixes this build lacks, so Play rebuilds it first "
+                                "(about 15 s)" % info["title"])
         native_btn.setToolTip("Recompile the decompiled game into a program for this PC; then Play runs it" if
                               st["exported"] else "Decompile with Ghidra first: the native build starts from its C export")
         can = st["exported"] and not busy and not cur.get("busy")
@@ -774,8 +789,9 @@ def run_gui():
         proc.finished.connect(finished)
         proc.start(cmd[0], cmd[1:])
 
-    def build_native():
-        """Run native/build_native.py on this game: SH-4 code to C, compiled with the runtime, disc exported."""
+    def build_native(then=None):
+        """Run native/build_native.py on this game: SH-4 code to C, compiled with the runtime, disc exported.
+        then: called after a successful build (Play uses it to launch the updated game)."""
         proj = cur["proj"]
         if not proj or cur.get("native_proc"):
             return
@@ -806,7 +822,12 @@ def run_gui():
             out(); logf.close()
             cur["native_proc"] = None; prog.setVisible(False); prog.setFormat("%p%")
             if code_ == 0 and project_state(proj)["native"]:
-                log("Done: the native PC game is built. Press ▶ Play to run it.")
+                log("Done: the native PC game is built. Press ▶ Play to run it." if not then else
+                    "Done: the native PC game is up to date.")
+                if then:
+                    show_project(proj)
+                    then()
+                    return
             else:
                 log("The native build stopped with exit code %d. The full log is in %s" % (code_, proj / "logs" / "native.log"))
             show_project(proj)
@@ -841,9 +862,13 @@ def run_gui():
     cpp_btn.clicked.connect(lambda: convert("cpp"))
     rust_btn.clicked.connect(lambda: convert("rust"))
     extract_btn.clicked.connect(extract_all)
-    native_btn.clicked.connect(build_native)
+    native_btn.clicked.connect(lambda: build_native())
     def play():
         proj, info = cur["proj"], cur["info"]
+        if native_stale(proj) and not cur.get("native_proc"):
+            log("The runtime has fixes this build lacks: rebuilding %s first …" % info["title"])
+            build_native(then=play)
+            return
         cmd, how = play_cmd(proj, info["disc"])
         if not cmd:
             QMessageBox.information(win, "Dreamcast Studio", "This game has no native build yet: "
