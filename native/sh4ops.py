@@ -72,7 +72,7 @@ OPS = [
     ("0010nnnnmmmm1011", "or", "op", "R({n}) |= R({m});"),
     ("0010nnnnmmmm1100", "cmpstr", "op",
      "{{ uint32_t x_ = R({n}) ^ R({m}); c->t = !(x_ & 0xFF) || !(x_ & 0xFF00) || !(x_ & 0xFF0000) || !(x_ & 0xFF000000); }}"),
-    ("0010nnnnmmmm1101", "xtrct", "op", "R({n}) = (R({n}) << 16) | (R({m}) >> 16);"),
+    ("0010nnnnmmmm1101", "xtrct", "op", "R({n}) = (R({m}) << 16) | (R({n}) >> 16);"),   # middle 32 bits of Rm:Rn
     ("0010nnnnmmmm1110", "muluw", "op", "c->macl = (uint32_t)(uint16_t)R({n}) * (uint32_t)(uint16_t)R({m});"),
     ("0010nnnnmmmm1111", "mulsw", "op", "c->macl = (uint32_t)((int32_t)(int16_t)R({n}) * (int32_t)(int16_t)R({m}));"),
     # ---- 0011 -------------------------------------------------------------------------

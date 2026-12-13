@@ -15,6 +15,8 @@
 #include "m1.h"
 #include "maple.h"
 #include "pvr.h"
+#include "render.h"
+#include "display.h"
 #include "aica.h"
 
 static uint8_t *vram, *aram, *flash, ocram[0x4000];
@@ -216,6 +218,24 @@ static void tmu_write(SH4 *c, uint32_t a, uint32_t old, uint32_t v) {
     }
 }
 
+/* write generations of VRAM, per 4 KB page, and of the palette: the renderer's texture cache checks them */
+static uint32_t page_gen[2048], vram_gen_clock = 1, pal_gen = 1;
+uint8_t *hw_vram(void) { return vram; }
+void hw_vram_touch(uint32_t lo, uint32_t hi) {
+    vram_gen_clock++;
+    for (uint32_t p = lo >> 12; p <= ((hi - 1) >> 12) && p < 2048; p++) page_gen[p] = vram_gen_clock;
+}
+uint32_t hw_vram_gen(uint32_t lo64, uint32_t hi64) {        /* a 64-bit area range lies in both banks */
+    uint32_t g = 0, a = (lo64 & 0x7FFFFF) >> 1, b = ((hi64 & 0x7FFFFF) >> 1) + 4;
+    if (hi64 - lo64 >= 0x800000u || b < a) { a = 0; b = 0x400000; }
+    for (uint32_t p = a >> 12; p <= ((b - 1) >> 12) && p < 1024; p++) {
+        if (page_gen[p] > g) g = page_gen[p];
+        if (page_gen[p + 1024] > g) g = page_gen[p + 1024];
+    }
+    return g;
+}
+uint32_t hw_pal_gen(void) { return pal_gen; }
+
 static uint32_t vram64(uint32_t o) {
     o &= 0x7FFFFF;
     return ((o >> 1) & 0x3FFFFC) | (o & 3) | ((o & 4) ? 0x400000 : 0);
@@ -336,14 +356,19 @@ void hw_wr(SH4 *c, uint32_t a, uint32_t v, int size) {
         return;
     }
     if (e >= 0x04000000u && e < 0x08000000u) {
-        if (e & 0x01000000u) arr_wr(vram + (e & 0x7FFFFF), v, size);
-        else arr_wr(vram + vram64(e), v, size);
+        uint32_t o = (e & 0x01000000u) ? (e & 0x7FFFFF) : vram64(e);
+        arr_wr(vram + o, v, size);
+        page_gen[o >> 12] = ++vram_gen_clock;
         return;
     }
     if (e >= 0x10000000u && e < 0x14000000u) {                    /* TA FIFO and texture paths */
         if (e < 0x10800000u) { ta_bytes += (unsigned)size; if (size == 4) pvr_ta_write(v); }
         else if (e < 0x11000000u) { if (size == 4) pvr_yuv_write(c, v); }             /* YUV converter */
-        else if (e >= 0x11000000u && e < 0x12000000u) { arr_wr(vram + vram64(e), v, size); tex_bytes += (unsigned)size; }
+        else if (e >= 0x11000000u && e < 0x12000000u) {
+            uint32_t o = vram64(e);
+            arr_wr(vram + o, v, size); tex_bytes += (unsigned)size;
+            page_gen[o >> 12] = ++vram_gen_clock;
+        }
         return;
     }
     Reg *r = reg(e);
@@ -351,6 +376,8 @@ void hw_wr(SH4 *c, uint32_t a, uint32_t v, int size) {
     else r->val = v;
     if (e == 0x005F8014) { r->writes++; pvr_start_render(c); return; }         /* STARTRENDER */
     if (e == 0x005F8144 && (v & 0x80000000u)) pvr_list_init();               /* TA_LIST_INIT */
+    if (e == 0x005F8160 && (v & 0x80000000u)) pvr_list_cont();               /* TA_LIST_CONT */
+    if ((e >= 0x005F9000 && e < 0x005FA000) || e == 0x005F8108) pal_gen++;    /* palette RAM, PAL_RAM_CTRL */
     if (e == 0x005F8148) pvr_yuv_setup(v, reg(0x005F814C)->val);               /* TA_YUV_TEX_BASE */
     if (e == 0x005F814C) pvr_yuv_setup(reg(0x005F8148)->val, v);               /* TA_YUV_TEX_CTRL */
     if (e == 0x005F7C18 && (v & 1)) { r->writes++; r->val = 1; pvr_dma(c); return; }   /* SB_PDST */
@@ -452,6 +479,7 @@ void hw_report(FILE *out) {
     maple_report(out);
     pvr_report(out);
     pvr_yuv_report(out);
+    display_report(out);
     fprintf(out, "PVR DMA: %lu transfers, %lu bytes\n", n_pvrdma, pvrdma_bytes);
     aica_report(out);
     fprintf(out, "ch2 DMA: %lu transfers, %lu bytes; G2 DMA: AICA %lu (%lu bytes), ext1 %lu, ext2 %lu, dev %lu\n",
@@ -470,3 +498,5 @@ void hw_report(FILE *out) {
     free(list);
     if (trace) fflush(trace);
 }
+
+uint32_t hw_vram64(uint32_t off) { return vram64(off); }

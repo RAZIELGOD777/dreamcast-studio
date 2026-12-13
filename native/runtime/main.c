@@ -14,6 +14,7 @@
 #include "rt.h"
 #include "m1.h"
 #include "maple.h"
+#include "display.h"
 
 uint8_t *g_ram;
 SH4 g_cpu;
@@ -264,6 +265,7 @@ static void peek_frame(SH4 *c) {
 
 void m1_frame(SH4 *c) {
     peek_frame(c);
+    display_vblank(c);
     uint32_t f = fn_of(g_loop_pc);
     for (unsigned i = 0; i < HOT; i++) {
         if (hot[i].fn == f) { hot[i].n++; break; }
@@ -271,7 +273,8 @@ void m1_frame(SH4 *c) {
     }
     unsigned seen = count_seen();
     static long stall_limit = -1;
-    if (stall_limit < 0) stall_limit = getenv("M1_STALL") ? atol(getenv("M1_STALL")) : 600;   /* 0: never */
+    if (stall_limit < 0) stall_limit = getenv("M1_STALL") ? atol(getenv("M1_STALL"))
+                                     : getenv("M1_WINDOW") ? 0 : 600;   /* 0: never; a window never stops by itself */
     if (seen != last_seen) { last_seen = seen; stall_frames = 0; }
     else if (stall_limit && ++stall_frames >= (unsigned)stall_limit) {
         char why[200];
@@ -537,7 +540,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "M1: %ld byte boot program, %u programs translated (%u functions in the first); running %d s\n",
             n, g_nprogs, g_nfns, seconds);
     signal(SIGALRM, on_alarm);
-    alarm((unsigned)seconds);
+    if (seconds > 0) alarm((unsigned)seconds);              /* 0: run until stopped */
     if (setjmp(restart)) {
         /* a program switch: start the new program where its loader sent it */
         g_depth = 0;

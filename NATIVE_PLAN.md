@@ -40,7 +40,7 @@ The Play button already runs `Projects/<game>/native/game <disc>` when that file
 
 **M3: PowerVR2 graphics.**
 - Parse the Tile Accelerator display lists (polygons, sprites, modifier volumes).
-- Render with OpenGL/Vulkan, including:
+- Render (a software renderer first, so frames can be checked as PNGs; a GPU path can follow), including:
   - texture formats (twiddled, VQ, palettes, YUV);
   - translucent sorting;
   - the framebuffer path for videos.
@@ -131,6 +131,26 @@ The default stall check (600 frames with no new code) can stop the run during th
 loop; run with `M1_STALL=0` to go further.
 
 Also left for M2: an SDL front end for the pad (it needs M3's window).
+
+## M3 status (2026-12-13): first pass working
+
+Army Men draws correctly through the language select, both movies, the title screen, the main menu, the
+pause menu and the first mission (3D barracks, Sarge, HUD, minimap).
+
+| Piece | File |
+| --- | --- |
+| TA capture: polygon headers and all vertex formats (packed, float, intensity, 16-bit UV, two volumes), sprites, user clip; one display list per parameter buffer (TA_ISP_BASE), drawn at STARTRENDER from PARAM_BASE | `pvr.c` |
+| Software renderer: textures (twiddled, linear, stride, VQ, 4/8-bit palettes, 1555/565/4444/YUV422, mipmapped textures use their top level) with a cache checked against VRAM writes per 4 KB page; perspective-correct, depth-tested triangles; the four texture shading modes, offset colour, PowerVR blend modes, punch-through alpha test, translucent list sorted back to front; culling; output to VRAM in the FB_W_CTRL format. Rows are split over up to 8 threads (`M1_THREADS`) | `render.c` |
+| Video output from VRAM via FB_R_CTRL/SOF1/SOF2/SIZE (interlace, line doubling); PNG screenshots (`M1_SHOT=<frame>,...`, `M1_SHOT_EVERY=<n>`, F12 in the window); SDL2 window (`M1_WINDOW=1`) paced to 60 Hz, pad on keyboard or game controller (arrows, Enter = Start, Z/X/A/S = A/B/X/Y, Q/W triggers, IJKL stick, Tab = fast) | `display.c` |
+
+Found on the way: `xtrct` had its registers swapped in the translator (it broke Sofdec's video
+decoder; any game code using it was affected too).
+
+Speed: menus and movies about 100 frames a second, the first mission about 80, on 8 threads.
+
+Not done yet: modifier volumes (shadows; probably also why the health bar's fill is missing), fog,
+mipmap level selection, bump mapping, the secondary accumulation buffer, SCALER_CTL scaling.
+`M1_TEXLOG=1` lists every texture decoded (`textures.txt`); `M1_CULLFLIP=1` flips the culling sign.
 
 ## M3/M4 decision (2026-12-13)
 

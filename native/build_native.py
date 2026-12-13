@@ -57,8 +57,23 @@ def export_disc(disc_path, out):
     stamp.write_text(src)
 
 
-def compile_all(srcs, objdir, cc, incs):
-    flags = ["-O1", "-ffp-contract=off", "-fno-strict-aliasing", "-fwrapv", "-w", "-g0", "-U_FORTIFY_SOURCE"] + ["-I" + str(i) for i in incs]
+def sdl2_flags():
+    """compile and link flags for SDL2 (the game window), or empty lists without it"""
+    try:
+        c = subprocess.run(["pkg-config", "--cflags", "sdl2"], capture_output=True, text=True)
+        l = subprocess.run(["pkg-config", "--libs", "sdl2"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return [], []
+    if c.returncode or l.returncode:
+        return [], []
+    return ["-DHAVE_SDL"] + c.stdout.split(), l.stdout.split()
+
+
+FAST = {"render", "display"}          # per-pixel code: built with -O2
+
+
+def compile_all(srcs, objdir, cc, incs, extra=()):
+    flags = ["-O1", "-ffp-contract=off", "-fno-strict-aliasing", "-fwrapv", "-w", "-g0", "-U_FORTIFY_SOURCE"] + ["-I" + str(i) for i in incs] + list(extra)
     objdir.mkdir(parents=True, exist_ok=True)
 
     def one(src):
@@ -66,7 +81,8 @@ def compile_all(srcs, objdir, cc, incs):
         if obj.exists() and obj.stat().st_mtime > src.stat().st_mtime and \
                 all(obj.stat().st_mtime > h.stat().st_mtime for i in incs for h in Path(i).glob("*.h")):
             return obj, None
-        r = subprocess.run([cc] + flags + ["-c", str(src), "-o", str(obj)], capture_output=True, text=True)
+        f = ["-O2" if x == "-O1" and src.stem in FAST and src.parent.name == "runtime" else x for x in flags]
+        r = subprocess.run([cc] + f + ["-c", str(src), "-o", str(obj)], capture_output=True, text=True)
         return obj, (r.stderr if r.returncode else None)
 
     objs = []
@@ -160,9 +176,12 @@ def main():
     t0 = time.time()
     rt = HERE / "runtime"
     srcs = sorted(gen.glob("**/*.c")) + sorted(rt.glob("*.c"))
-    objs = compile_all(srcs, out / "obj", args.cc, [rt])
+    sdl_c, sdl_l = sdl2_flags()
+    if not sdl_c:
+        print("  (no SDL2 found: building without the game window)")
+    objs = compile_all(srcs, out / "obj", args.cc, [rt], sdl_c)
     exe = out / "game_m1"
-    r = subprocess.run([args.cc, "-o", str(exe)] + [str(o) for o in objs] + ["-lm"], capture_output=True, text=True)
+    r = subprocess.run([args.cc, "-o", str(exe)] + [str(o) for o in objs] + ["-lm"] + sdl_l, capture_output=True, text=True)
     if r.returncode:
         sys.exit("link failed:\n" + r.stderr[-4000:])
     print("  compiled and linked in %.1f s -> %s" % (time.time() - t0, exe))

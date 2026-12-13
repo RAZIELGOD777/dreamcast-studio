@@ -5,6 +5,7 @@
 #include <stdint.h>
 void pvr_ta_write(uint32_t v);
 void pvr_list_init(void);
+void pvr_list_cont(void);
 #include "sh4rt.h"
 void pvr_start_render(SH4 *c);
 void pvr_report(FILE *out);
