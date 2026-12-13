@@ -10,7 +10,7 @@
  *   - time: the ARM runs at about 22.6 MHz of SH-4 virtual time and catches up whenever the SH-4
  *     touches AICA RAM or registers, and at every hardware event.
  *   - the 64 voices (PCM, ADPCM, noise; envelopes, level, pan) mixed to 44.1 kHz stereo for the
- *     window (SDL audio) and M1_WAV. The effects DSP is not run: a voice sent only to it plays dry. */
+ *     window (SDL audio) and M1_WAV, and the effects DSP (reverb, echo) the driver programs. */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -672,6 +672,132 @@ int aica_audio_take(int16_t *out, int max) {
     return n;
 }
 
+/* ---- the effects DSP --------------------------------------------------------------------------------
+ * Runs its program of up to 128 steps once per sample. Registers (offsets in the AICA block):
+ *   3000 COEF[128] (13-bit, in bits 15-3)   3200 MADRS[64] (ring offsets, in words)
+ *   3400 MPRO[128] (64-bit steps, four 16-bit words each in its own 32-bit slot)
+ *   2804 RBL 14-13 (ring 8K/16K/32K/64K words), RBP 11-0 (ring base, 2 KB units)
+ *   2000+4*n EFSDL 11-8 / EFPAN 4-0: how loud each of the 16 outputs (EFREG) is in the mix.
+ * Inputs: MIXS[16], the voices' sends (IMXL level to the ISEL slot), and MEMS[32], values read
+ * back from the ring. Working values are 24-bit; TEMP is a 128-entry ring that moves with DEC, the
+ * ring position, which drops by one each sample. Ring words are 16-bit floats unless NOFL. */
+static int32_t d_temp[128], d_mems[32], d_mixs[16], d_efreg[16];
+static int32_t d_memval[4];
+static int32_t d_frc, d_yreg, d_adrs;
+static uint32_t d_dec;
+static int d_last = -1;               /* last step with any bits set (-1: no program) */
+static int d_dirty = 1;
+static unsigned long dsp_samples;
+
+static inline int32_t sx24(int32_t v) { return (int32_t)((uint32_t)v << 8) >> 8; }
+static inline int32_t clamp24(int64_t v) { return v > 0x7FFFFF ? 0x7FFFFF : v < -0x800000 ? -0x800000 : (int32_t)v; }
+
+/* 24-bit value <-> the 16-bit ring format: sign 15, exponent 14-11 (leading sign-bit run), mantissa 10-0 */
+static uint16_t to_float16(int32_t v) {
+    uint32_t sign = ((uint32_t)v >> 23) & 1, e = 0;
+    uint32_t u = (uint32_t)v & 0xFFFFFF;
+    uint32_t t = (u ^ (u << 1)) & 0xFFFFFF;          /* where the bit below the sign first differs */
+    while (e < 12 && !(t & 0x800000)) { t <<= 1; e++; }
+    u = e < 12 ? (u << e) & 0x3FFFFF : (u << 11) & 0x3FFFFF;
+    return (uint16_t)(sign << 15 | e << 11 | ((u >> 11) & 0x7FF));
+}
+static int32_t from_float16(uint16_t f) {
+    uint32_t sign = (f >> 15) & 1, e = (f >> 11) & 15, m = f & 0x7FF;
+    uint32_t u = m << 11;
+    if (e > 11) { e = 11; u |= sign << 22; }
+    else u |= (sign ^ 1) << 22;
+    u |= sign << 23;
+    return sx24((int32_t)u) >> e;
+}
+
+static void dsp_scan(void) {
+    d_last = -1;
+    for (int st = 127; st >= 0; st--) {
+        uint32_t b = 0x3400 + st * 16;
+        if (R16(b) | R16(b + 4) | R16(b + 8) | R16(b + 12)) { d_last = st; break; }
+    }
+    d_dirty = 0;
+}
+
+static void dsp_run(void) {
+    memset(d_efreg, 0, sizeof d_efreg);
+    if (d_dirty) dsp_scan();
+    if (d_last < 0) return;
+    dsp_samples++;
+    uint32_t r2804 = R16(0x2804);
+    uint32_t ring_mask = (0x2000u << ((r2804 >> 13) & 3)) - 1;  /* in words */
+    uint32_t ring_base = (r2804 & 0xFFF) << 11;                 /* in bytes */
+    int64_t acc = 0;
+    int32_t shifted = 0;
+    for (int st = 0; st <= d_last; st++) {
+        uint32_t b = 0x3400 + st * 16;
+        uint32_t w0 = R16(b), w1 = R16(b + 4), w2 = R16(b + 8), w3 = R16(b + 12);
+        uint32_t tra = (w0 >> 9) & 0x7F, twt = (w0 >> 8) & 1, twa = (w0 >> 1) & 0x7F;
+        uint32_t xsel = (w1 >> 15) & 1, ysel = (w1 >> 13) & 3, ira = (w1 >> 7) & 0x3F;
+        uint32_t iwt = (w1 >> 6) & 1, iwa = (w1 >> 1) & 0x1F;
+        uint32_t table = (w2 >> 15) & 1, mwt = (w2 >> 14) & 1, mrd = (w2 >> 13) & 1, ewt = (w2 >> 12) & 1;
+        uint32_t ewa = (w2 >> 8) & 15, adrl = (w2 >> 7) & 1, frcl = (w2 >> 6) & 1, shift = (w2 >> 4) & 3;
+        uint32_t yrl = (w2 >> 3) & 1, negb = (w2 >> 2) & 1, zero = (w2 >> 1) & 1, bsel = w2 & 1;
+        uint32_t nofl = (w3 >> 15) & 1, masa = (w3 >> 9) & 0x3F, adreb = (w3 >> 8) & 1, nxadr = (w3 >> 7) & 1;
+
+        /* the input this step reads */
+        int32_t in;
+        if (ira < 0x20) in = d_mems[ira];
+        else if (ira < 0x30) in = d_mixs[ira - 0x20] << 4;           /* 20-bit sends -> 24-bit */
+        else in = 0;                                                /* EXTS: CD audio, not played */
+        in = sx24(in);
+        /* a ring read two steps ago lands in MEMS now */
+        if (iwt) { d_mems[iwa] = d_memval[st & 3]; if (ira == iwa) in = d_memval[st & 3]; }
+
+        int32_t tmp = d_temp[(tra + d_dec) & 0x7F];
+        int64_t B = 0;
+        if (!zero) { B = bsel ? acc : sx24(tmp); if (negb) B = -B; }
+        int64_t X = xsel ? in : sx24(tmp);
+        int32_t Y;
+        switch (ysel) {
+        case 0: Y = d_frc; break;
+        case 1: Y = (int16_t)R16(0x3000 + st * 4) >> 3; break;    /* COEF of this step, 13-bit */
+        case 2: Y = (d_yreg >> 11) & 0x1FFF; break;
+        default: Y = (d_yreg >> 4) & 0xFFF; break;
+        }
+        if (ysel >= 2) Y = (int32_t)((uint32_t)Y << 19) >> 19;    /* 13-bit signed */
+        if (yrl) d_yreg = in;
+
+        /* the accumulator of the step before, scaled, is what this step stores */
+        switch (shift) {
+        case 0: shifted = clamp24(acc); break;
+        case 1: shifted = clamp24(acc * 2); break;
+        case 2: shifted = sx24((int32_t)(acc * 2)); break;
+        default: shifted = sx24((int32_t)acc); break;
+        }
+        acc = ((X * Y) >> 12) + B;
+        acc = sx24((int32_t)acc);
+
+        if (twt) d_temp[(twa + d_dec) & 0x7F] = shifted;
+        if (frcl) d_frc = shift == 3 ? (shifted & 0xFFF) : ((shifted >> 11) & 0x1FFF);
+        if ((mrd || mwt) && (st & 1)) {                              /* the ring is reached on odd steps */
+            uint32_t addr = R16(0x3200 + masa * 4);
+            if (!table) addr += d_dec;
+            if (adreb) addr += (uint32_t)d_adrs & 0xFFF;
+            if (nxadr) addr++;
+            addr &= table ? 0xFFFF : ring_mask;
+            uint32_t at = (ring_base + addr * 2) & 0x1FFFFE;
+            if (mrd) {
+                uint16_t w = (uint16_t)(g_aram[at] | g_aram[at + 1] << 8);
+                d_memval[(st + 2) & 3] = nofl ? sx24((int32_t)w << 8) : from_float16(w);
+            }
+            if (mwt) {
+                uint16_t w = nofl ? (uint16_t)(shifted >> 8) : to_float16(shifted);
+                g_aram[at] = (uint8_t)w; g_aram[at + 1] = (uint8_t)(w >> 8);
+            }
+        }
+        if (adrl) d_adrs = shift == 3 ? (shifted >> 12) & 0xFFF : (in >> 16);
+        if (ewt) d_efreg[ewa] += shifted >> 8;
+    }
+    d_dec--;
+    memset(d_mixs, 0, sizeof d_mixs);
+}
+
 static void voices_tick(void) {
     float L = 0, R = 0;
     int mixing = audio_wanted || wav;
@@ -681,28 +807,38 @@ static void voices_tick(void) {
         envelope(ch, v);
         if (!v->on) continue;
         if (mixing) {
-            uint32_t b = ch * 0x80, r24 = R16(b + 0x24), r28 = R16(b + 0x28);
-            uint32_t disdl = (r24 >> 8) & 15, pan = r24 & 0x1F;
-            if (!disdl) {                            /* sent only to the DSP: without it, play the send dry */
-                uint32_t imxl = (R16(b + 0x20) >> 4) & 15, isel = R16(b + 0x20) & 15;
-                uint32_t ef = R16(0x2000 + isel * 4);
-                disdl = imxl && ((ef >> 8) & 15) ? imxl : 0;
-                pan = ef & 0x1F;
-            }
-            if (disdl) {
-                float g = gain_send[disdl];
-                if (!(r28 & 0x40)) g *= gain_att[(int)v->att] * gain_tl[r28 >> 8];   /* VOFF bypasses both */
+            uint32_t b = ch * 0x80, r24 = R16(b + 0x24), r28 = R16(b + 0x28), r20 = R16(b + 0x20);
+            uint32_t disdl = (r24 >> 8) & 15, pan = r24 & 0x1F, imxl = (r20 >> 4) & 15;
+            if (disdl || (imxl && d_last >= 0)) {
+                float g = (r28 & 0x40) ? 1.0f : gain_att[(int)v->att] * gain_tl[r28 >> 8];   /* VOFF bypasses both */
                 if (g > 0.00002f) {
                     float x = voice_sample(ch, v) * g;
-                    float pl = 1, pr = 1, a = gain_pan[pan & 15];
-                    if (pan & 0x10) pl = a; else pr = a;
-                    L += x * pl; R += x * pr;
+                    if (disdl) {
+                        float pl = 1, pr = 1, a = gain_pan[pan & 15], d = x * gain_send[disdl];
+                        if (pan & 0x10) pl = a; else pr = a;
+                        L += d * pl; R += d * pr;
+                    }
+                    if (imxl && d_last >= 0) {                /* the send to the DSP, 20-bit */
+                        int32_t m = d_mixs[r20 & 15] + (int32_t)(x * gain_send[imxl] * 16.0f);
+                        d_mixs[r20 & 15] = m > 0x7FFFF ? 0x7FFFF : m < -0x80000 ? -0x80000 : m;
+                    }
                 }
             }
         }
         voice_advance(ch, v);
     }
     if (!mixing) return;
+    if (d_last >= 0 || d_dirty) {
+        dsp_run();
+        for (int i = 0; i < 16; i++) {
+            if (!d_efreg[i]) continue;
+            uint32_t ef = R16(0x2000 + i * 4), lvl = (ef >> 8) & 15, pan = ef & 0x1F;
+            if (!lvl) continue;
+            float x = (float)d_efreg[i] * gain_send[lvl], pl = 1, pr = 1, a = gain_pan[pan & 15];
+            if (pan & 0x10) pl = a; else pr = a;
+            L += x * pl; R += x * pr;
+        }
+    }
     uint32_t mv = R16(MVOL_REG) & 15;
     float m = gain_send[mv];
     L *= m; R *= m;
@@ -822,6 +958,13 @@ static void aica_reg_write(uint32_t off, uint32_t v, int size, int from_arm) {
             if (r == 0x18) voice_pitch((int)ch);
             return;
         }
+        if (off >= 0x3000 && off < 0x3C00) {
+            if (off >= 0x3400) d_dirty = 1;              /* the DSP program changed */
+            if (alog && alog_left > 0 && getenv("M1_DSPLOG")) {
+                alog_left--;
+                fprintf(alog, "%llu %s DSP %04X = %04X\n", (unsigned long long)samples, from_arm ? "ARM" : "SH4", off, v);
+            }
+        }
         W16(off, v);
         return;
     }
@@ -882,9 +1025,9 @@ void aica_init(void) {
 
 void aica_report(FILE *out) {
     fprintf(out, "AICA: ARM7 %s, %llu instructions, pc %08X, mode %02X; %llu FIQs, %llu SWIs, %llu undefined; "
-            "%llu samples, %lu key-ons; SH-4 -> ARM commands %lu, ARM -> SH-4 interrupts %lu\n",
+            "%llu samples, %lu key-ons, DSP %d steps (ran %lu samples); SH-4 -> ARM commands %lu, ARM -> SH-4 interrupts %lu\n",
             arm_reset ? "held in reset" : "running", arm.instrs, arm.r[15], arm.cpsr & 0x1F, arm.fiqs, arm.swis,
-            arm.undefs, (unsigned long long)samples, keyons, arm_cmds, sh4_irqs);
+            arm.undefs, (unsigned long long)samples, keyons, d_last + 1, dsp_samples, arm_cmds, sh4_irqs);
     fprintf(out, "  key-ons with a direct level %lu, sent only to the DSP %lu; MVOL %04X; output peak %.0f%s\n",
             keyons_dry, keyons_fx_only, R16(MVOL_REG), peak, wav ? ", written to the WAV file" : "");
     if (wav) { wav_header(wav, wav_frames); fflush(wav); }

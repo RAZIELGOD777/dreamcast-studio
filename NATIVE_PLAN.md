@@ -172,8 +172,12 @@ The AICA's 64 voices are now mixed to 44.1 kHz stereo (aica.c):
 - envelopes (attack, decay 1/2 with the decay level, release, key rate scaling, LPSLNK), with the
   real state and level reported through MONEG, so voices stay busy until their release ends;
 - TL, DISDL and DIPAN, MVOL and MONO. Linear interpolation between samples.
-- Not done: the effects DSP (a voice sent only to it plays dry instead), LFOs, the filter envelope,
-  CDDA/XA from the disc.
+- The effects DSP: the program the driver loads (up to 128 steps a sample), COEF, MADRS, the ring
+  in sound RAM (RBP/RBL) with its 16-bit float words, TEMP/MEMS/MIXS, outputs mixed by EFSDL/EFPAN.
+  `native/tests/aica_dsp_test.c` checks it with an echo program. Army Men does not use it: the game
+  clears the program the driver loads and sends no voice to it. `M1_DSPLOG=1` (with M1_AICALOG) logs
+  writes to the program and coefficients.
+- Not done: LFOs, the filter envelope, CDDA/XA from the disc.
 
 Output: in the window, SDL audio, and the sound card paces the frames (it waits while more than
 about 60 ms is queued; Tab still fast-forwards); `M1_MUTE=1` turns it off. `M1_WAV=out.wav` writes
