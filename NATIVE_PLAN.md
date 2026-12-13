@@ -132,11 +132,10 @@ loop; run with `M1_STALL=0` to go further.
 
 Also left for M2: an SDL front end for the pad (it needs M3's window).
 
-## Choice to make before M3
+## M3/M4 decision (2026-12-13)
 
-M3 and M4 can be written from scratch, which keeps the MIT license. Or they can reuse Flycast's
-PowerVR2 renderer and AICA code. That's much faster and well-tested, but Flycast is GPL-2, so the
-runtime would have to be a separate GPL-2 project, not part of this MIT repository.
+M3 and M4 are written from scratch: our own PowerVR2 renderer and AICA mixer, so the repository stays
+MIT. No Flycast code. Other projects (Voldorium) are used for ideas only.
 
 ## Notes
 
