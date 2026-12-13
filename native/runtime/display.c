@@ -90,19 +90,25 @@ static void chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n) {
     uint8_t t[4]; be32(t, c); fwrite(t, 1, 4, f);
 }
 
-int display_png(const char *path) {
+/* write ARGB pixels as a PNG; with alpha set, an RGBA one */
+int write_png(const char *path, const uint32_t *px, int w, int h, int alpha) {
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
     static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
     fwrite(sig, 1, 8, f);
-    uint8_t ihdr[13]; be32(ihdr, (uint32_t)img_w); be32(ihdr + 4, (uint32_t)img_h);
-    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;
+    int ch = alpha ? 4 : 3;
+    uint8_t ihdr[13]; be32(ihdr, (uint32_t)w); be32(ihdr + 4, (uint32_t)h);
+    ihdr[8] = 8; ihdr[9] = alpha ? 6 : 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;
     chunk(f, "IHDR", ihdr, 13);
-    size_t raw_n = (size_t)img_h * ((size_t)img_w * 3 + 1);
+    size_t raw_n = (size_t)h * ((size_t)w * (size_t)ch + 1);
     uint8_t *raw = malloc(raw_n), *q = raw;
-    for (int y = 0; y < img_h; y++) {
+    for (int y = 0; y < h; y++) {
         *q++ = 0;
-        for (int x = 0; x < img_w; x++) { uint32_t c = img[y * img_w + x]; *q++ = (uint8_t)(c >> 16); *q++ = (uint8_t)(c >> 8); *q++ = (uint8_t)c; }
+        for (int x = 0; x < w; x++) {
+            uint32_t c = px[y * w + x];
+            *q++ = (uint8_t)(c >> 16); *q++ = (uint8_t)(c >> 8); *q++ = (uint8_t)c;
+            if (alpha) *q++ = (uint8_t)(c >> 24);
+        }
     }
     size_t nblocks = (raw_n + 65534) / 65535, z_n = 2 + raw_n + nblocks * 5 + 4;
     uint8_t *z = malloc(z_n), *o = z;
@@ -120,8 +126,13 @@ int display_png(const char *path) {
     chunk(f, "IEND", NULL, 0);
     fclose(f);
     free(raw); free(z);
-    n_shots++;
     return 1;
+}
+
+int display_png(const char *path) {
+    int ok = write_png(path, img, img_w, img_h, 0);
+    if (ok) n_shots++;
+    return ok;
 }
 
 static void shot(uint64_t frame) {

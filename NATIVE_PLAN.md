@@ -148,9 +148,21 @@ decoder; any game code using it was affected too).
 
 Speed: menus and movies about 100 frames a second, the first mission about 80, on 8 threads.
 
-Not done yet: modifier volumes (shadows; probably also why the health bar's fill is missing), fog,
-mipmap level selection, bump mapping, the secondary accumulation buffer, SCALER_CTL scaling.
-`M1_TEXLOG=1` lists every texture decoded (`textures.txt`); `M1_CULLFLIP=1` flips the culling sign.
+Shadows: Army Men uses no modifier volumes (no type-6 parameters, no shadow or two-volume polygons);
+its shadows are translucent blob textures under each soldier, and those draw. The missing health-bar
+fill was PT_ALPHA_REF: its reset value is 0xFF (only fully opaque texels punch through), the runtime
+had 0, so the bar frame's transparent middle wrote depth over the fill.
+
+Not done yet: modifier volumes (no test game uses them so far), fog, mipmap level selection, bump
+mapping, the secondary accumulation buffer, SCALER_CTL scaling.
+
+Renderer debug aids:
+- `M1_TEXLOG=1`: every texture decoded, to `textures.txt`; `M1_TEXDUMP=1`: each one as
+  `textures/<tcw>_<tsp>.png` (with alpha).
+- `M1_DLDUMP=<frame>`: the display list drawn at that frame, every strip and vertex, to `dl.txt`.
+- `M1_ONLYLIST=0|2|4`: draw only the opaque, translucent or punch-through list.
+- `M1_PIXDBG=x,y`: every depth test and colour write at that pixel, on stderr.
+- `M1_CULLFLIP=1` flips the culling sign.
 
 ## M3/M4 decision (2026-12-13)
 

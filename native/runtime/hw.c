@@ -112,6 +112,7 @@ void hw_init(void) {
     char p[1200];
     snprintf(p, sizeof p, "%s/hw_trace.txt", g_dir);
     trace = fopen(p, "w");
+    reg(0x005F811C)->val = 0xFF;                      /* PT_ALPHA_REF: only fully opaque texels punch through */
     for (int ch = 0; ch < 3; ch++) {                  /* reset values of the CPU timers */
         reg(0xFFD80008 + 12u * ch)->val = 0xFFFFFFFFu;
         reg(0xFFD8000C + 12u * ch)->val = 0xFFFFFFFFu;

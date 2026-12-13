@@ -25,7 +25,7 @@ static uint32_t blk[16];
 static int nw, need = 8;
 static int list = -1;          /* list type of the current list, -1 between lists */
 static int vert64;             /* vertices of the current header are 64 bytes */
-static unsigned long n_lists[5], n_polys, n_verts, n_renders, n_unmatched;
+static unsigned long n_lists[5], n_polys, n_verts, n_renders, n_unmatched, n_modvol, n_shadowbit, n_twovol;
 static const uint32_t list_end_bit[5] = {1u << 7, 1u << 8, 1u << 9, 1u << 10, 1u << 21};
 
 /* display lists, one per parameter buffer */
@@ -176,6 +176,8 @@ static void param(void) {
         if (type == 4) vert64 = (tex && col == 1) || (tex && vol);
         else vert64 = 1;                            /* sprites and modifier volumes */
         n_polys++;
+        if (type == 6) n_modvol++;
+        else { if ((pcw >> 7) & 1) n_shadowbit++; if (vol) n_twovol++; }
         header(type);
         break;
     }
@@ -223,12 +225,42 @@ void pvr_list_init(void) {
 /* TA_LIST_CONT: more lists into the same buffer */
 void pvr_list_cont(void) { nw = 0; list = -1; strip_v0 = -1; }
 
+/* M1_DLDUMP=<frame>: the first display list drawn from that frame on, as text, to dl.txt */
+static void dump_list(const RList *l) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/dl.txt", g_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    static const char *names[5] = {"opaque", "opaque modifier", "translucent", "translucent modifier", "punch-through"};
+    for (int k = 0; k < 5; k++) {
+        fprintf(f, "== %s: %d strips\n", names[k], l->nstrips[k]);
+        for (int i = 0; i < l->nstrips[k]; i++) {
+            const RStrip *st = &l->strips[k][i];
+            const RPoly *p = &l->polys[st->poly];
+            fprintf(f, "strip %d poly %d: pcw %08X isp %08X tsp %08X tcw %08X clip %d (%d,%d)-(%d,%d)\n", i, st->poly,
+                    p->pcw, p->isp, p->tsp, p->tcw, p->clip, p->cx0, p->cy0, p->cx1, p->cy1);
+            for (int v = 0; v < st->nv; v++) {
+                const RVtx *x = &l->verts[st->v0 + v];
+                fprintf(f, "   %8.2f %8.2f z %-10.6g uv %.4f %.4f  base %.2f %.2f %.2f %.2f  offs %.2f %.2f %.2f %.2f\n",
+                        x->x, x->y, x->z, x->u, x->v, x->base[0], x->base[1], x->base[2], x->base[3],
+                        x->offs[0], x->offs[1], x->offs[2], x->offs[3]);
+            }
+        }
+    }
+    fclose(f);
+}
+
 /* a render takes a few milliseconds on the hardware: about 1.5 ms here */
 void pvr_start_render(SH4 *c) {
     n_renders++;
     int i = find_list(hw_get(0x005F8020) & 0x00FFFFFC);
     if (i < 0) { n_unmatched++; i = cur; }
-    if (i >= 0) render_list(&dl[i]);
+    if (i >= 0) {
+        static long dump_at = -2;
+        if (dump_at == -2) dump_at = getenv("M1_DLDUMP") ? atol(getenv("M1_DLDUMP")) : -1;
+        if (dump_at >= 0 && (long)hw_vblanks() >= dump_at) { dump_list(&dl[i]); dump_at = -1; }
+        render_list(&dl[i]);
+    }
     hw_later(c, 0x005F6900, (1u << 0) | (1u << 1) | (1u << 2), 300000, NULL);
 }
 
@@ -236,8 +268,10 @@ void pvr_report(FILE *out) {
     char rs[200];
     render_stats(rs, sizeof rs);
     fprintf(out, "PowerVR: renders %lu (%lu without a matching list); lists ended: opaque %lu, opaque mod %lu, translucent %lu, "
-            "trans mod %lu, punch-through %lu; polygon headers %lu, vertices %lu\n%s\n", n_renders, n_unmatched,
-            n_lists[0], n_lists[1], n_lists[2], n_lists[3], n_lists[4], n_polys, n_verts, rs);
+            "trans mod %lu, punch-through %lu; polygon headers %lu, vertices %lu; modifier volume headers %lu, "
+            "polygons with the shadow bit %lu, with two volumes %lu; FPU_SHAD_SCALE %08X\n%s\n", n_renders, n_unmatched,
+            n_lists[0], n_lists[1], n_lists[2], n_lists[3], n_lists[4], n_polys, n_verts, n_modvol, n_shadowbit, n_twovol,
+            hw_get(0x005F8074), rs);
 }
 
 /* ---- the YUV converter ------------------------------------------------------------------------------

@@ -16,6 +16,8 @@
 #include "rt.h"
 #include "m1.h"
 #include "render.h"
+#include "display.h"
+#include <sys/stat.h>
 
 /* registers used here */
 #define FB_W_CTRL       0x005F8048
@@ -108,7 +110,21 @@ static uint32_t mip_vq(int log2w) {
     return off;                        /* 2x2: 1, 4x4: 2, 8x8: 6, 16x16: 22 ... */
 }
 
+static Tex *dump_pending;             /* M1_TEXDUMP=1: each decoded texture as textures/<tcw>_<tsp>.png */
+static Tex *decode_texture(uint32_t tcw, uint32_t tsp);
 static Tex *get_texture(uint32_t tcw, uint32_t tsp) {
+    Tex *t = decode_texture(tcw, tsp);
+    if (dump_pending && t) {
+        char path[1300];
+        snprintf(path, sizeof path, "%s/textures", g_dir);
+        mkdir(path, 0755);
+        snprintf(path, sizeof path, "%s/textures/%08X_%08X.png", g_dir, tcw, tsp);
+        write_png(path, t->px, t->w, t->h, 1);
+    }
+    dump_pending = NULL;
+    return t;
+}
+static Tex *decode_texture(uint32_t tcw, uint32_t tsp) {
     int lu = (int)((tsp >> 3) & 7), lv = (int)(tsp & 7);
     int w = 8 << lu, h = 8 << lv;
     uint32_t fmt = (tcw >> 27) & 7, mip = tcw >> 31, vq = (tcw >> 30) & 1;
@@ -155,6 +171,9 @@ static Tex *get_texture(uint32_t tcw, uint32_t tsp) {
     n_tex_decoded++; n_tex_frame++;
     static FILE *texlog; static int texlog_init;
     if (!texlog_init) { texlog_init = 1; if (getenv("M1_TEXLOG")) { char pth[1200]; snprintf(pth, sizeof pth, "%s/textures.txt", g_dir); texlog = fopen(pth, "w"); } }
+    static int texdump = -1;
+    if (texdump < 0) texdump = getenv("M1_TEXDUMP") != NULL;
+    if (texdump) dump_pending = t;
     if (texlog) fprintf(texlog, "frame %lu: tcw %08X tsp %08X -> %dx%d fmt %u%s%s%s%s stride %u at %06X\n", n_frames, tcw, tsp, w, h, fmt,
                         vq ? " vq" : "", mip ? " mip" : "", twiddled ? " twiddled" : " linear", stride_sel ? " stride" : "", stride, base);
 
@@ -243,7 +262,8 @@ typedef struct {
     int zmode, zwrite, gouraud, offset, textured;
     float pt_ref;
 } State;
-static int autosort;                   /* translucent list sorted per pixel by the hardware */
+static int autosort;
+static int pix_x = -1, pix_y = -1;     /* M1_PIXDBG=x,y: report every depth test at that pixel */                   /* translucent list sorted per pixel by the hardware */
 static float cull_val;
 
 static int zpass(int mode, float nz, float oz) {
@@ -382,6 +402,9 @@ static void draw_tri(const State *s, const RVtx *a, const RVtx *b, const RVtx *c
             if (w2 < 0) w2 = 0;
             if (s->p->clip == 3 && x >= s->p->cx0 && x <= s->p->cx1 && y >= s->p->cy0 && y <= s->p->cy1) continue;
             float z = w0 * a->z + w1 * b->z + w2 * c->z;
+            if (x == pix_x && y == pix_y)
+                fprintf(stderr, "pixel %d,%d: list %d tsp %08X tcw %08X z %g vs %g mode %d -> %s\n", x, y, s->list,
+                        s->p->tsp, s->p->tcw, z, zrow[x], zm, zpass(zm, z, zrow[x]) ? "pass" : "fail");
             if (!zpass(zm, z, zrow[x])) continue;
             float pa = w0, pb = w1, pc = w2;
             if (persp) {
@@ -424,6 +447,7 @@ static void draw_tri(const State *s, const RVtx *a, const RVtx *b, const RVtx *c
                     memcpy(C, R, sizeof C);
                 }
             }
+            if (x == pix_x && y == pix_y) fprintf(stderr, "   writes %02X%02X%02X%02X over %08X\n", C[0], C[1], C[2], C[3], crow[x]);
             crow[x] = (uint32_t)C[0] << 24 | (uint32_t)C[1] << 16 | (uint32_t)C[2] << 8 | (uint32_t)C[3];
             if (zwrite) zrow[x] = z;
         }
@@ -613,7 +637,10 @@ static void write_framebuffer(void) {
 
 void render_list(const RList *l) {
     if (!spread[1]) for (uint32_t i = 0; i < 1024; i++) { uint32_t s = 0; for (int b = 0; b < 10; b++) s |= ((i >> b) & 1) << (2 * b); spread[i] = s; }
-    if (cull_flip < 0) cull_flip = getenv("M1_CULLFLIP") ? 1 : 0;
+    if (cull_flip < 0) {
+        cull_flip = getenv("M1_CULLFLIP") ? 1 : 0;
+        if (getenv("M1_PIXDBG")) sscanf(getenv("M1_PIXDBG"), "%d,%d", &pix_x, &pix_y);
+    }
     vram = hw_vram();
     uint32_t tile = hw_get(GLOB_TILE_CLIP);
     int w = (int)((tile & 0x3F) + 1) * 32, h = (int)(((tile >> 16) & 0xF) + 1) * 32;
@@ -642,9 +669,11 @@ void render_list(const RList *l) {
     for (int i = 0; i < n_overflow; i++) { free(overflow[i].px); overflow[i].px = NULL; }
     n_overflow = 0;
     nstates = ncmds = 0;
-    draw_list(l, 0);
-    draw_list(l, 4);
-    draw_list(l, 2);
+    static int only = -2;                  /* M1_ONLYLIST=<0|2|4>: draw just that list (debugging) */
+    if (only == -2) only = getenv("M1_ONLYLIST") ? atoi(getenv("M1_ONLYLIST")) : -1;
+    if (only < 0 || only == 0) draw_list(l, 0);
+    if (only < 0 || only == 4) draw_list(l, 4);
+    if (only < 0 || only == 2) draw_list(l, 2);
     draw_all();
     write_framebuffer();
     n_frames++;
