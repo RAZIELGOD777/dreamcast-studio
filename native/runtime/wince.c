@@ -909,7 +909,6 @@ API(TerminateProcess) { m1_stop(c, "the game ended its process", c->pr); }
 
 /* DirectX and the controllers: answered in the next steps (W2 graphics, W3 sound, W4 input) */
 #define E_FAIL 0x80004005u
-API(DirectDrawCreate) { hle_note("DirectDrawCreate: not supported yet (Windows CE graphics, step W2)"); RET(E_FAIL); }
 API(DirectSoundCreate) { hle_note("DirectSoundCreate: not supported yet (step W3)"); RET(E_FAIL); }
 API(DirectSoundEnumerateW) { RET(0); }
 API(DirectInputCreateW) { hle_note("DirectInputCreateW: not supported yet (step W4)"); RET(E_FAIL); }
@@ -944,14 +943,30 @@ static const struct { const char *name; ApiFn fn; } apis[] = {
     A(SetBkColor), A(SetBkMode), A(SetTextColor), A(ExtTextOutW), A(FindResourceW), A(LoadResource),
     A(RegOpenKeyExW), A(RegCreateKeyExW), A(RegCloseKey), A(RegQueryValueExW), A(RegSetValueExW),
     A(SetFirmwareValues), A(ResetToFirmware), A(ExitThread), A(TerminateProcess),
-    A(DirectDrawCreate), A(DirectSoundCreate), A(DirectSoundEnumerateW), A(DirectInputCreateW),
+    {"DirectDrawCreate", wce_DirectDrawCreate}, A(DirectSoundCreate), A(DirectSoundEnumerateW), A(DirectInputCreateW),
     A(MapleEnumerateDevices), A(MapleCreateDevice),
 #undef A
 };
 
 /* ---- the import thunks ------------------------------------------------------------------------------- */
-static struct Thunk { char dll[24], name[48]; int ord; ApiFn fn; unsigned long calls; uint32_t first_pr; } th[THUNK_MAX];
+static struct Thunk { char dll[24], name[48]; int ord; ApiFn fn; unsigned long calls; uint32_t first_pr, ret; } th[THUNK_MAX];
 static int nth;
+
+/* for d3d.c and the other system stand-ins */
+uint32_t wce_alloc(uint32_t n) { uint32_t a = gmalloc(n); if (a) memset(g_vm + a, 0, n); return a; }
+void wce_free(uint32_t a) { gfree(a); }
+uint8_t *wce_ptr(uint32_t a) { return P(a); }
+void wce_advance_ms(SH4 *c, uint32_t ms) { advance_ms(c, ms); }
+uint32_t wce_time_ms(SH4 *c) { return (uint32_t)vtime_ms(c); }
+/* a thunk for a function written in C (a COM method, say): unwritten ones (fn NULL) return ret */
+uint32_t wince_thunk_fn(const char *dll, const char *name, void (*fn)(SH4 *c), uint32_t ret) {
+    if (nth >= THUNK_MAX) return 0;
+    struct Thunk *t = &th[nth];
+    snprintf(t->dll, sizeof t->dll, "%s", dll);
+    snprintf(t->name, sizeof t->name, "%s", name);
+    t->ord = -1; t->fn = fn; t->ret = ret;
+    return THUNK_BASE + 4u * (uint32_t)nth++;
+}
 
 static ApiFn find_api(const char *name) {
     for (size_t i = 0; i < sizeof apis / sizeof apis[0]; i++) if (!strcmp(apis[i].name, name)) return apis[i].fn;
@@ -1063,13 +1078,14 @@ void wince_api(SH4 *c, uint32_t a) {
     if (!t->calls++) t->first_pr = c->pr;
     if (t->fn) { t->fn(c); return; }
     if (unknown_logged++ < 64)
-        hle_note("%s %s not written yet: returned 0 (args %08X %08X %08X %08X, from %08X)", t->dll, t->name,
-                 c->r[4], c->r[5], c->r[6], c->r[7], c->pr);
-    c->r[0] = 0;
+        hle_note("%s %s not written yet: returned %X (args %08X %08X %08X %08X, from %08X)", t->dll, t->name,
+                 t->ret, c->r[4], c->r[5], c->r[6], c->r[7], c->pr);
+    c->r[0] = t->ret;
 }
 
 void wince_report(FILE *out) {
     if (!g_wince) return;
+    d3d_report(out);
     fprintf(out, "\nWindows CE program %s: heap %u KB in use (peak %u KB), %lu files opened, %lu not found\n",
             exe_name, heap_now / 1024, heap_peak / 1024, files_opened, files_missing);
     fprintf(out, "system functions the game called (* = not written yet):\n");

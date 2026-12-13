@@ -27,6 +27,9 @@ typedef struct {
 } RList;
 
 void render_list(const RList *l);
+/* Windows CE games (d3d.c): the clear colour and depth to start the next render with, instead of the
+ * background polygon in parameter memory (on = 0: back to the hardware's way) */
+void render_set_background(int on, uint32_t argb, float depth);
 void render_stats(char *buf, int n);
 
 /* VRAM access for the renderer and the display (hw.c) */

@@ -589,6 +589,11 @@ static void draw_all(void) {
     pthread_barrier_wait(&done);
 }
 
+static int bg_override;
+static uint32_t bg_argb;
+static float bg_depth;
+void render_set_background(int on, uint32_t argb, float depth) { bg_override = on; bg_argb = argb; bg_depth = depth; }
+
 /* the background plane: ISP_BACKGND_T points at a three-vertex polygon in parameter memory */
 static uint32_t background_colour(void) {
     uint32_t t = hw_get(ISP_BACKGND_T);
@@ -662,8 +667,8 @@ void render_list(const RList *l) {
 
     autosort = !(hw_get(ISP_FEED_CFG) & 1);
     cull_val = f32(hw_get(FPU_CULL_VAL));
-    uint32_t bg = background_colour();
-    float bgz = f32(hw_get(ISP_BACKGND_D));
+    uint32_t bg = bg_override ? bg_argb : background_colour();
+    float bgz = bg_override ? bg_depth : f32(hw_get(ISP_BACKGND_D));
     for (int i = 0; i < bw * bh; i++) { cbuf[i] = bg; zbuf[i] = bgz; }
     n_tex_frame = 0;
     for (int i = 0; i < n_overflow; i++) { free(overflow[i].px); overflow[i].px = NULL; }
