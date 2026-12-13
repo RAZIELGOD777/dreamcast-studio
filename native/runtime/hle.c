@@ -88,6 +88,78 @@ static void flash_load(void) {
     if (f) { if (fread(hw_flash(), 1, 128 << 10, f) != 128 << 10) hle_note("flash.bin is short"); fclose(f); }
 }
 
+/* A console that was set up once has, in its flash: the factory region record (partition 0) and, in the
+ * user partition (2), a header and the system settings block the BIOS writes at first boot (language,
+ * stereo/mono, auto-start, date). Games read them through the FLASHROM calls; some search for the
+ * settings block until they find it. Blank partitions get these, the region taken from the disc. */
+static unsigned flash_crc(const uint8_t *b) {          /* CRC-16/CCITT over a block's first 62 bytes */
+    unsigned n = 0xFFFF;
+    for (int i = 0; i < 62; i++) {
+        n ^= (unsigned)b[i] << 8;
+        for (int k = 0; k < 8; k++) n = (n & 0x8000) ? ((n << 1) ^ 0x1021) : (n << 1);
+    }
+    return ~n & 0xFFFF;
+}
+
+static int flash_blank(uint32_t off, uint32_t len) {
+    const uint8_t *fl = hw_flash();
+    for (uint32_t i = 0; i < len; i++) if (fl[off + i] != 0xFF) return 0;
+    return 1;
+}
+
+static void flash_defaults(SH4 *c) {
+    static int done;
+    if (done) return;
+    done = 1;
+    uint8_t *fl = hw_flash();
+    /* the disc's areas (IP.BIN at 8C008000, offset 0x30: "JUE"): the first one the game allows */
+    char area[9] = {0};
+    for (int i = 0; i < 8; i++) area[i] = (char)rd8(c, 0x8C008030u + i);
+    char region = strchr(area, 'U') ? '1' : strchr(area, 'E') ? '2' : strchr(area, 'J') ? '0' : '1';
+    char tv = region == '2' ? '1' : '0';                   /* PAL for Europe, NTSC otherwise */
+    int changed = 0;
+    if (flash_blank(0x1A000, 0x2000)) {
+        char rec[17];
+        snprintf(rec, sizeof rec, "00%c1%cDreamcast  ", region, tv);
+        memcpy(fl + 0x1A000, rec, 16);
+        memcpy(fl + 0x1A0A0, rec, 16);                     /* the BIOS keeps a second copy */
+        changed = 1;
+        hle_note("flash: factory record for region %c (disc areas \"%.8s\")", region, area);
+    }
+    uint8_t *p = fl + 0x1C000;
+    if (flash_blank(0x1C000, 0x4000)) {
+        memcpy(p, "KATANA_FLASH____", 16);                 /* block 0: the partition header */
+        p[16] = 2; p[17] = 0;
+        changed = 1;
+    }
+    /* the settings block (id 5), unless a valid one is there already (a game may have formatted the
+     * partition itself, leaving it without one). Allocation bitmap, the partition's last block: one bit
+     * per block after the header, from the top bit of its first byte, used in order, cleared = in use */
+    uint8_t *bm = p + 0x4000 - 64;
+    int used = 0, have = 0;
+    while (used < 254 && !(bm[used / 8] & (0x80 >> (used % 8)))) used++;
+    for (int k = 1; k <= used; k++) {
+        const uint8_t *b = p + 64 * k;
+        if (b[0] == 0x05 && b[1] == 0x00 && (unsigned)(b[62] | b[63] << 8) == flash_crc(b)) have = 1;
+    }
+    if (!have && memcmp(p, "KATANA_FLASH", 12) == 0 && p[16] == 2 && used < 253) {
+        uint8_t *b = p + 64 * (used + 1);
+        memset(b, 0xFF, 64);
+        b[0] = 0x05; b[1] = 0x00;
+        b[2] = b[3] = b[4] = b[5] = 0x00;                  /* date: the BIOS's start of time */
+        b[6] = 0x00;
+        b[7] = 1;                                          /* language: 0 JP, 1 EN, 2 DE, 3 FR, 4 ES, 5 IT */
+        b[8] = 0;                                          /* stereo */
+        b[9] = 0;                                          /* auto-start discs */
+        unsigned crc = flash_crc(b);
+        b[62] = crc & 0xFF; b[63] = crc >> 8;
+        bm[used / 8] &= (uint8_t)~(0x80 >> (used % 8));
+        changed = 1;
+        hle_note("flash: system settings block added (English, stereo)");
+    }
+    if (changed) flash_save();
+}
+
 void hle_install_vectors(void) {
     for (uint32_t v = 0xB0; v <= 0xE0; v += 4) {
         uint32_t stub = HLE_BASE + (v - 0xB0) * 4;     /* 16 bytes apart */
@@ -366,6 +438,13 @@ void hle_syscall(SH4 *c, uint32_t addr) {
         break;
     case 0xB8: {                                              /* FLASHROM */
         n_sys[2][R(7) & 31]++;
+        flash_defaults(c);
+        {   /* M1_FLASHLOG=1: the first 200 calls, to stderr */
+            static int on = -1, n;
+            if (on < 0) on = getenv("M1_FLASHLOG") != NULL;
+            if (on && n++ < 200)
+                fprintf(stderr, "FLASHROM fn %u r4 %08X r5 %08X r6 %08X pr %08X\n", R(7), R(4), R(5), R(6), c->pr);
+        }
         static const uint32_t part[5][2] = {{0x1A000, 0x2000}, {0x18000, 0x2000}, {0x1C000, 0x4000},
                                             {0x10000, 0x8000}, {0x00000, 0x10000}};
         if (R(7) == 0) {                                      /* INFO(partition, out[2]) */

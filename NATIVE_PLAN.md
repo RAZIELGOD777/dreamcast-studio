@@ -212,7 +212,14 @@ work: the app menu's studio still offered Flycast until this rebuild.
 Import now names broken .gdi files: missing track files, or track files shared with another .gdi in
 the same folder (all the .gdi games directly in /mnt/6TB/Sega Dreamcast read Quake III's tracks).
 
-Open: Virtua Tennis 2 shows the SEGA SPORTS logo, then a grey screen (PC parked at 8C001020).
+Virtua Tennis 2 (fourth game) parked on a grey screen after the SEGA SPORTS logo: it searches the
+flash's user partition for the system settings block the BIOS writes at a console's first boot, and
+a blank flash never has one. The runtime now gives blank flash what a set-up console has: the
+factory region record (partition 0, region from the disc's areas) and, in partition 2, the
+KATANA_FLASH header plus a settings block (id 5, English, stereo; CRC-16/CCITT over 62 bytes;
+allocation bitmap in the partition's last block, one bit per block after the header, top bit first,
+cleared = used). A partition a game formatted itself gets the block added. VT2 now reaches its menus,
+player select and matches. `M1_FLASHLOG=1` prints the first 200 FLASHROM calls.
 
 ## Quake III Arena (2026-12-13): third game, three programs
 
