@@ -571,6 +571,10 @@ API(SetLastError) { last_error = ARG(0); RET(0); }
 /* files */
 static uint32_t open_path(SH4 *c, const char *path, uint32_t access, uint32_t disp) {
     const char *rest;
+    if (!strncasecmp(path, "\\Device\\", 8)) {          /* a driver (\Device\CDROM0): DeviceIoControl only */
+        uint32_t h = h_new(H_OTHER);
+        return h;
+    }
     if (on_disc(path, &rest)) {
         DirEnt e;
         if (iso_find(rest, &e) || e.dir) { last_error = 2; return INVALID_HANDLE; }
@@ -911,7 +915,6 @@ API(TerminateProcess) { m1_stop(c, "the game ended its process", c->pr); }
 #define E_FAIL 0x80004005u
 API(DirectSoundCreate) { hle_note("DirectSoundCreate: not supported yet (step W3)"); RET(E_FAIL); }
 API(DirectSoundEnumerateW) { RET(0); }
-API(DirectInputCreateW) { hle_note("DirectInputCreateW: not supported yet (step W4)"); RET(E_FAIL); }
 API(MapleEnumerateDevices) { RET(0); }
 API(MapleCreateDevice) { RET(E_FAIL); }
 
@@ -943,7 +946,7 @@ static const struct { const char *name; ApiFn fn; } apis[] = {
     A(SetBkColor), A(SetBkMode), A(SetTextColor), A(ExtTextOutW), A(FindResourceW), A(LoadResource),
     A(RegOpenKeyExW), A(RegCreateKeyExW), A(RegCloseKey), A(RegQueryValueExW), A(RegSetValueExW),
     A(SetFirmwareValues), A(ResetToFirmware), A(ExitThread), A(TerminateProcess),
-    {"DirectDrawCreate", wce_DirectDrawCreate}, A(DirectSoundCreate), A(DirectSoundEnumerateW), A(DirectInputCreateW),
+    {"DirectDrawCreate", wce_DirectDrawCreate}, A(DirectSoundCreate), A(DirectSoundEnumerateW), {"DirectInputCreateW", wce_DirectInputCreateW},
     A(MapleEnumerateDevices), A(MapleCreateDevice),
 #undef A
 };
@@ -1086,6 +1089,7 @@ void wince_api(SH4 *c, uint32_t a) {
 void wince_report(FILE *out) {
     if (!g_wince) return;
     d3d_report(out);
+    dinput_report(out);
     fprintf(out, "\nWindows CE program %s: heap %u KB in use (peak %u KB), %lu files opened, %lu not found\n",
             exe_name, heap_now / 1024, heap_peak / 1024, files_opened, files_missing);
     fprintf(out, "system functions the game called (* = not written yet):\n");

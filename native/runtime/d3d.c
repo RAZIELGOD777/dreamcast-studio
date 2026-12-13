@@ -49,7 +49,7 @@
 #define SCR_H 480
 #define FB0 0x000000u                    /* framebuffers: VRAM 32-bit area, below 2 MB */
 #define FB1 0x096000u
-#define TEX_LO 0x400000u                 /* textures: 64-bit area 4-8 MB (physical 2-4 and 6-8 MB) */
+#define TEX_LO 0x258000u                 /* textures: 64-bit area above the framebuffers (physical 1.2-8 MB) */
 #define TEX_HI 0x800000u
 
 static unsigned long n_frames, n_prims, n_tris, n_uploads, n_scenes;
@@ -83,6 +83,8 @@ static int obj_kind(SH4 *c, uint32_t o) { return o ? (int)rd32(c, o + 8) : 0; }
 
 M(AddRef) { uint32_t r = rd32(c, THIS + 4) + 1; wr32(c, THIS + 4, r); RET(r); }
 M(Release) { uint32_t r = rd32(c, THIS + 4); if (r) r--; wr32(c, THIS + 4, r); RET(r); }
+static int cur_tex_is(int i);
+static void cur_tex_clear(void);
 
 /* GUIDs, as the bytes sit in memory */
 typedef struct { const char *name; uint8_t b[16]; } Guid;
@@ -125,7 +127,9 @@ typedef struct {
     uint32_t caps, pfflags, rmask, gmask, bmask, amask, fourcc;
     int fmt;                    /* PowerVR texture format: 0 ARGB1555, 1 RGB565, 2 ARGB4444, -1 none */
     uint32_t fb;                /* front/back buffer: VRAM offset (32-bit area) */
-    uint32_t mem;               /* the pixels in program memory (textures, plain surfaces, lock copies) */
+    uint8_t *host;              /* the pixels of textures and plain surfaces (host memory, like VRAM) */
+    uint32_t stage;             /* while locked: the copy the program writes, in its memory */
+    int refs, dirty;
     uint32_t obj, texobj;
     int back, zbuf;
     uint32_t tex64, tw, th;     /* VRAM copy of a texture: 64-bit area address, stored size */
@@ -137,14 +141,40 @@ typedef struct {
 #define NSURF 2048
 static Surf surf[NSURF];
 static int nsurf;
-static uint32_t tex_next = TEX_LO;
+/* VRAM for textures: first fit over the blocks in use, kept sorted */
+typedef struct { uint32_t at, size; } Block;
+static Block blocks[4096];
+static int nblocks;
+static uint32_t vram_used, vram_peak;
+static unsigned long vram_full;
+static uint32_t vram_alloc(uint32_t size) {
+    size = (size + 31) & ~31u;
+    uint32_t at = TEX_LO;
+    int i = 0;
+    for (; i < nblocks; i++) { if (blocks[i].at - at >= size) break; at = blocks[i].at + blocks[i].size; }
+    if (TEX_HI - at < size || nblocks == 4096) return 0;
+    memmove(&blocks[i + 1], &blocks[i], (size_t)(nblocks - i) * sizeof *blocks);
+    blocks[i] = (Block){at, size};
+    nblocks++;
+    vram_used += size;
+    if (vram_used > vram_peak) vram_peak = vram_used;
+    return at;
+}
+static void vram_free(uint32_t at) {
+    for (int i = 0; i < nblocks; i++) if (blocks[i].at == at) {
+        vram_used -= blocks[i].size;
+        memmove(&blocks[i], &blocks[i + 1], (size_t)(nblocks - i - 1) * sizeof *blocks);
+        nblocks--;
+        return;
+    }
+}
 static uint32_t vt_surf, vt_tex;
 static int primary = -1;
 
 static int log2_of(uint32_t n) { int k = 0; while ((1u << k) < n) k++; return k; }
 
 static int surf_new(void) {
-    for (int i = 1; i < NSURF; i++) if (!surf[i].used) { memset(&surf[i], 0, sizeof surf[i]); surf[i].used = 1; surf[i].back = surf[i].zbuf = -1; if (i >= nsurf) nsurf = i + 1; return i; }
+    for (int i = 1; i < NSURF; i++) if (!surf[i].used) { memset(&surf[i], 0, sizeof surf[i]); surf[i].used = 1; surf[i].refs = 1; surf[i].back = surf[i].zbuf = -1; if (i >= nsurf) nsurf = i + 1; return i; }
     return -1;
 }
 static void fmt_from_masks(Surf *s) {
@@ -158,32 +188,30 @@ static void set_565(Surf *s) {
     s->bpp = 16; s->pfflags = 0x40; s->rmask = 0xF800; s->gmask = 0x07E0; s->bmask = 0x001F; s->amask = 0; s->fmt = 1;
 }
 
-/* framebuffer <-> program memory, for Lock/Unlock and Blt on the front and back buffers */
-static void fb_to_mem(Surf *s) {
-    uint8_t *v = hw_vram(), *m = wce_ptr(s->mem);
-    for (uint32_t y = 0; y < s->h; y++) memcpy(m + y * s->pitch, v + s->fb + y * SCR_W * 2, s->w * 2);
-}
-static void mem_to_fb(Surf *s) {
-    uint8_t *v = hw_vram(), *m = wce_ptr(s->mem);
-    for (uint32_t y = 0; y < s->h; y++) memcpy(v + s->fb + y * SCR_W * 2, m + y * s->pitch, s->w * 2);
+static int is_fb(const Surf *s) { return s->fb != ~0u && (s->role == R_PRIMARY || s->role == R_BACK); }
+/* a surface's pixels: the framebuffer in VRAM for the front and back buffers, else host memory */
+static uint8_t *px(Surf *s) {
+    if (is_fb(s)) return hw_vram() + s->fb;
+    if (!s->host) s->host = calloc(1, (size_t)s->pitch * s->h);
+    return s->host;
 }
 
 /* a texture's pixels into VRAM: 16-bit texels in scan order at its 64-bit area address */
 extern void hw_vram_touch(uint32_t lo, uint32_t hi);
+/* called when a texture is drawn and its pixels changed since the last upload */
 static void tex_upload(Surf *s) {
-    if (s->fmt < 0 || !s->mem) return;
+    if (s->fmt < 0) return;
+    s->dirty = 0;
     if (!s->tex64) {
         s->tw = 1u << log2_of(s->w < 8 ? 8 : s->w);
         s->th = 1u << log2_of(s->h < 8 ? 8 : s->h);
         if (s->tw > 1024) s->tw = 1024;
         if (s->th > 1024) s->th = 1024;
         s->lu = log2_of(s->tw) - 3; s->lv = log2_of(s->th) - 3;
-        uint32_t bytes = s->tw * s->th * 2;
-        if (tex_next + bytes > TEX_HI) { hle_note("texture memory full (%u textures)", nsurf); tex_next = TEX_LO; }
-        s->tex64 = tex_next;
-        tex_next += (bytes + 31) & ~31u;
+        s->tex64 = vram_alloc(s->tw * s->th * 2);
+        if (!s->tex64) { if (vram_full++ < 5) hle_note("texture memory full: a %ux%u texture is not drawn", s->w, s->h); return; }
     }
-    uint8_t *v = hw_vram(), *m = wce_ptr(s->mem);
+    uint8_t *v = hw_vram(), *m = px(s);
     int key = s->has_ckey && s->fmt == 1;      /* colour-keyed RGB565: stored as ARGB1555 with the key transparent */
     for (uint32_t y = 0; y < s->th; y++) {
         for (uint32_t x = 0; x < s->tw; x++) {
@@ -227,11 +255,24 @@ static uint32_t surf_obj(int i) {
     if (!surf[i].obj) surf[i].obj = new_obj(vt_surf, K_SURF, i);
     return surf[i].obj;
 }
+static void surf_free(int i) {
+    Surf *s = &surf[i];
+    if (s->back > 0 && s->back != i) surf_free(s->back);
+    free(s->host);
+    if (s->tex64) vram_free(s->tex64);
+    if (s->stage) wce_free(s->stage);
+    if (s->obj) wce_free(s->obj);
+    if (s->texobj) wce_free(s->texobj);
+    if (cur_tex_is(i)) cur_tex_clear();
+    memset(s, 0, sizeof *s);
+}
 
 /* ---- the device's state and the scene being collected ------------------------------------------------ */
 static uint32_t rs[256];                 /* render states */
 static uint32_t tss[8][32];              /* texture stage states */
 static int cur_tex = -1;                 /* surface bound to stage 0 */
+static int cur_tex_is(int i) { return cur_tex == i; }
+static void cur_tex_clear(void) { cur_tex = -1; }
 static float mat_world[16], mat_view[16], mat_proj[16];
 static uint32_t vp_x, vp_y, vp_w = SCR_W, vp_h = SCR_H;
 static uint32_t clear_argb = 0xFF000000u;
@@ -245,7 +286,9 @@ static void scene_reset(void) {
 }
 static int poly_for_state(int *list_out) {
     uint32_t pcw = 0, isp = 0, tsp = 0, tcw = 0;
-    Surf *t = (cur_tex >= 0 && surf[cur_tex].used && surf[cur_tex].tex64) ? &surf[cur_tex] : NULL;
+    Surf *t = (cur_tex > 0 && surf[cur_tex].used && surf[cur_tex].role == R_TEXTURE) ? &surf[cur_tex] : NULL;
+    if (t && (t->dirty || !t->tex64)) tex_upload(t);
+    if (t && !t->tex64) t = NULL;
     int textured = t != NULL;
     pcw |= (uint32_t)textured << 3;
     pcw |= (rs[29] ? 1u : 0u) << 2;                              /* SPECULARENABLE: offset colour */
@@ -432,14 +475,26 @@ static void wait_vblank(SH4 *c) {
 
 /* ---- IDirectDrawSurface4 -------------------------------------------------------------------------- */
 static Surf *S(SH4 *c) { int i = obj_index(c, THIS); return i > 0 && i < NSURF ? &surf[i] : NULL; }
+static unsigned long n_freed;
+M(surf_AddRef) { Surf *s = S(c); if (!s) { RET(0); return; } RET(++s->refs); }
+M(surf_Release) {
+    Surf *s = S(c);
+    if (!s || !s->used) { RET(0); return; }
+    if (--s->refs > 0) { RET(s->refs); return; }
+    surf_free((int)(s - surf));
+    n_freed++;
+    RET(0);
+}
 M(surf_QueryInterface) {
     uint32_t g = c->r[5], out = c->r[6];
     int i = obj_index(c, THIS);
     if (is_guid(c, g, IID_TEX2) || is_guid(c, g, IID_TEX)) {
         if (!surf[i].texobj) surf[i].texobj = new_obj(vt_tex, K_TEX, i);
+        surf[i].refs++;
         wr32(c, out, surf[i].texobj); RET(DD_OK); return;
     }
     if (is_guid(c, g, IID_DDS) || is_guid(c, g, IID_DDS2) || is_guid(c, g, IID_DDS3) || is_guid(c, g, IID_DDS4)) {
+        surf[i].refs++;
         wr32(c, out, THIS); RET(DD_OK); return;
     }
     log_guid(c, "Surface::QueryInterface", g);
@@ -453,8 +508,8 @@ M(surf_Restore) { RET(DD_OK); }
 M(surf_GetAttachedSurface) {
     Surf *s = S(c);
     uint32_t caps = rd32(c, c->r[5]), out = c->r[6];
-    if (s && (caps & 0x4) && s->back > 0) { wr32(c, out, surf_obj(s->back)); RET(DD_OK); return; }
-    if (s && (caps & 0x20000) && s->zbuf > 0) { wr32(c, out, surf_obj(s->zbuf)); RET(DD_OK); return; }
+    if (s && (caps & 0x4) && s->back > 0) { surf[s->back].refs++; wr32(c, out, surf_obj(s->back)); RET(DD_OK); return; }
+    if (s && (caps & 0x20000) && s->zbuf > 0) { surf[s->zbuf].refs++; wr32(c, out, surf_obj(s->zbuf)); RET(DD_OK); return; }
     wr32(c, out, 0);
     RET(DDERR_NOTFOUND);
 }
@@ -468,9 +523,12 @@ M(surf_Lock) {
     Surf *s = S(c);
     uint32_t rect = c->r[5], desc = c->r[6];
     if (!s) { RET(DDERR_INVALIDPARAMS); return; }
-    if (!s->mem) s->mem = wce_alloc(s->pitch * s->h);
-    if (s->fb != ~0u && (s->role == R_PRIMARY || s->role == R_BACK)) fb_to_mem(s);
-    uint32_t at = s->mem;
+    if (!s->stage) {
+        s->stage = wce_alloc(s->pitch * s->h);
+        if (!s->stage) { RET(0x8876017Cu); return; }                     /* DDERR_OUTOFMEMORY */
+        memcpy(wce_ptr(s->stage), px(s), (size_t)s->pitch * s->h);
+    }
+    uint32_t at = s->stage;
     if (rect) at += rd32(c, rect + 4) * s->pitch + rd32(c, rect) * (s->bpp / 8);
     put_desc(c, desc, s, at);
     s->locked = 1;
@@ -480,14 +538,18 @@ M(surf_Unlock) {
     Surf *s = S(c);
     if (!s) { RET(DD_OK); return; }
     s->locked = 0;
-    if (s->role == R_TEXTURE) tex_upload(s);
-    else if (s->fb != ~0u && (s->role == R_PRIMARY || s->role == R_BACK)) mem_to_fb(s);
+    if (s->stage) {
+        memcpy(px(s), wce_ptr(s->stage), (size_t)s->pitch * s->h);
+        wce_free(s->stage);
+        s->stage = 0;
+        s->dirty = 1;
+    }
     RET(DD_OK);
 }
 M(surf_SetColorKey) {
     Surf *s = S(c);
     uint32_t flags = c->r[5], key = c->r[6];
-    if (s && key && (flags & 0x8)) { s->has_ckey = 1; s->ckey = rd32(c, key); if (s->role == R_TEXTURE && s->tex64) tex_upload(s); }
+    if (s && key && (flags & 0x8)) { s->has_ckey = 1; s->ckey = rd32(c, key); s->dirty = 1; }
     RET(DD_OK);
 }
 M(surf_GetColorKey) { Surf *s = S(c); if (s && s->has_ckey) { wr32(c, c->r[6], s->ckey); wr32(c, c->r[6] + 4, s->ckey); RET(DD_OK); } else RET(DDERR_NOTFOUND); }
@@ -503,15 +565,8 @@ M(surf_Flip) {
     RET(DD_OK);
 }
 /* Blt: colour fill, or a copy between surfaces (stretched by nearest pixel; source colour key) */
-static uint16_t *pixels(Surf *s) {
-    if (!s->mem) s->mem = wce_alloc(s->pitch * s->h);
-    if (s->fb != ~0u && (s->role == R_PRIMARY || s->role == R_BACK)) fb_to_mem(s);
-    return (uint16_t *)wce_ptr(s->mem);
-}
-static void done_pixels(Surf *s) {
-    if (s->role == R_TEXTURE) tex_upload(s);
-    else if (s->fb != ~0u && (s->role == R_PRIMARY || s->role == R_BACK)) mem_to_fb(s);
-}
+static uint16_t *pixels(Surf *s) { return (uint16_t *)px(s); }
+static void done_pixels(Surf *s) { s->dirty = 1; }
 static void rect_of(SH4 *c, uint32_t r, Surf *s, int out[4]) {
     if (r) { for (int i = 0; i < 4; i++) out[i] = (int)rd32(c, r + 4u * (uint32_t)i); }
     else { out[0] = out[1] = 0; out[2] = (int)s->w; out[3] = (int)s->h; }
@@ -567,7 +622,7 @@ M(surf_BltFast) {
 M(surf_GetDC) { wr32(c, c->r[5], 0x00000D00u); RET(DD_OK); }
 M(surf_ReleaseDC) { RET(DD_OK); }
 static const Method m_surf[] = {
-    {"QueryInterface", surf_QueryInterface}, {"AddRef", AddRef}, {"Release", Release},
+    {"QueryInterface", surf_QueryInterface}, {"AddRef", surf_AddRef}, {"Release", surf_Release},
     {"AddAttachedSurface", surf_AddAttachedSurface}, {"AddOverlayDirtyRect", 0}, {"Blt", surf_Blt}, {"BltBatch", 0},
     {"BltFast", surf_BltFast}, {"DeleteAttachedSurface", 0}, {"EnumAttachedSurfaces", 0}, {"EnumOverlayZOrders", 0},
     {"Flip", surf_Flip}, {"GetAttachedSurface", surf_GetAttachedSurface}, {"GetBltStatus", 0}, {"GetCaps", surf_GetCaps},
@@ -584,24 +639,26 @@ static const Method m_surf[] = {
 /* ---- IDirect3DTexture2 ---------------------------------------------------------------------------- */
 M(tex_QueryInterface) {
     int i = obj_index(c, THIS);
+    if (i <= 0 || i >= NSURF || !surf[i].used) { RET(E_NOINTERFACE); return; }
+    surf[i].refs++;
     if (is_guid(c, c->r[5], IID_TEX2) || is_guid(c, c->r[5], IID_TEX)) { wr32(c, c->r[6], THIS); RET(DD_OK); return; }
     wr32(c, c->r[6], surf_obj(i)); RET(DD_OK);
 }
 M(tex_GetHandle) { wr32(c, c->r[6], (uint32_t)obj_index(c, THIS)); RET(DD_OK); }
 M(tex_Load) {                                                    /* copy another texture's pixels into this one */
     int d = obj_index(c, THIS), s = obj_index(c, c->r[5]);
-    if (d > 0 && s > 0 && surf[s].mem) {
+    if (d > 0 && s > 0 && surf[d].used && surf[s].used) {
         Surf *D = &surf[d], *Sx = &surf[s];
-        if (!D->mem) D->mem = wce_alloc(D->pitch * D->h);
+        uint8_t *dp = px(D), *sp = px(Sx);
         uint32_t rows = D->h < Sx->h ? D->h : Sx->h, bytes = (D->pitch < Sx->pitch ? D->pitch : Sx->pitch);
-        for (uint32_t y = 0; y < rows; y++) memcpy(wce_ptr(D->mem + y * D->pitch), wce_ptr(Sx->mem + y * Sx->pitch), bytes);
+        for (uint32_t y = 0; y < rows; y++) memcpy(dp + y * D->pitch, sp + y * Sx->pitch, bytes);
         if (Sx->has_ckey) { D->has_ckey = 1; D->ckey = Sx->ckey; }
-        tex_upload(D);
+        D->dirty = 1;
     }
     RET(DD_OK);
 }
 static const Method m_tex[] = {
-    {"QueryInterface", tex_QueryInterface}, {"AddRef", AddRef}, {"Release", Release},
+    {"QueryInterface", tex_QueryInterface}, {"AddRef", surf_AddRef}, {"Release", surf_Release},
     {"GetHandle", tex_GetHandle}, {"PaletteChanged", 0}, {"Load", tex_Load},
 };
 
@@ -828,7 +885,7 @@ M(dd_CreateSurface) {
         s->fb = FB0; primary = i;
         if ((flags & 0x20) && rd32(c, d + 20)) {                 /* BACKBUFFERCOUNT: one back buffer */
             int b = surf_new();
-            surf[b] = *s; surf[b].obj = 0; surf[b].texobj = 0; surf[b].back = -1;
+            surf[b] = *s; surf[b].obj = 0; surf[b].texobj = 0; surf[b].back = -1; surf[b].refs = 1;
             surf[b].role = R_BACK; surf[b].fb = FB1; surf[b].caps = (caps & ~0x200u) | 0x4 | 0x2000;
             s->back = b;
             render_target = b;
@@ -839,11 +896,9 @@ M(dd_CreateSurface) {
         s->role = R_ZBUF; s->bpp = 16; s->pitch = s->w * 2; s->fmt = -1;
     } else if (caps & 0x1000) {                                  /* TEXTURE */
         s->role = R_TEXTURE;
-        s->mem = wce_alloc(s->pitch * s->h);
         if (flags & 0x10000) { s->has_ckey = 1; s->ckey = rd32(c, d + 64); }
     } else {
         s->role = R_PLAIN;
-        s->mem = wce_alloc(s->pitch * s->h);
     }
     wr32(c, out, surf_obj(i));
     RET(DD_OK);
@@ -875,7 +930,7 @@ M(dd_EnumDisplayModes) {
 }
 M(dd_GetAvailableVidMem) {
     if (c->r[6]) wr32(c, c->r[6], 8u << 20);
-    if (c->r[7]) wr32(c, c->r[7], TEX_HI - tex_next);
+    if (c->r[7]) wr32(c, c->r[7], TEX_HI - TEX_LO - vram_used);
     RET(DD_OK);
 }
 M(dd_WaitForVerticalBlank) { wait_vblank(c); RET(DD_OK); }
@@ -919,8 +974,9 @@ void d3d_report(FILE *out) {
     if (!vt_dd) return;
     unsigned tex = 0, plain = 0;
     for (int i = 1; i < nsurf; i++) if (surf[i].used) { tex += surf[i].role == R_TEXTURE; plain += surf[i].role == R_PLAIN; }
+    fprintf(out, "Direct3D: %lu surfaces freed; %lu textures could not get VRAM\n", n_freed, vram_full);
     fprintf(out, "Direct3D: %lu frames flipped, %lu scenes drawn, %lu primitives (%lu triangles), %lu texture uploads; "
-            "%u textures (%u KB of VRAM), %u plain surfaces\n", n_frames, n_scenes, n_prims, n_tris, n_uploads, tex,
-            (tex_next - TEX_LO) / 1024, plain);
+            "%u textures alive (VRAM peak %u KB), %u plain surfaces\n", n_frames, n_scenes, n_prims, n_tris, n_uploads, tex,
+            vram_peak / 1024, plain);
     for (int k = 0; k < nfvf; k++) fprintf(out, "  vertex format %08X: %lu draws\n", fvf_kind[k], fvf_seen[k]);
 }

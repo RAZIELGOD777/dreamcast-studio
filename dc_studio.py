@@ -194,15 +194,15 @@ def play_cmd(proj, disc):
 
 
 def is_wince(info):
-    """Windows CE games boot Microsoft's kernel (0WINCEOS.BIN) and run a .EXE under it; the native runtime has
-    no MMU / Windows CE support yet, so they cannot be played natively."""
+    """Windows CE games boot Microsoft's kernel (0WINCEOS.BIN) and run a .EXE under it. The native runtime
+    runs the .EXE itself and provides the Windows CE functions it calls (DirectDraw, Direct3D, DirectInput …)."""
     return str(info.get("boot", "")).upper() == "0WINCEOS.BIN"
 
 
-WINCE_NOTE = ("%s is a Windows CE game: the disc boots Microsoft's Windows CE kernel (0WINCEOS.BIN), which "
-              "then runs the game as a Windows program (.EXE). Windows CE support in the native runtime is being "
-              "built: the game's program already starts, but its graphics (DirectDraw / Direct3D), sound and "
-              "controls are not done yet, so it cannot be played yet. You can decompile it and export the code.")
+WINCE_NOTE = ("%s is a Windows CE game: on the console Microsoft's Windows CE kernel (0WINCEOS.BIN) runs the "
+              "game as a Windows program (.EXE). The native build runs that program directly, with its graphics "
+              "(Direct3D) and controller (DirectInput) done by the studio's runtime. Not done yet: sound "
+              "(DirectSound) and VMU saves, so it plays silently and cannot save.")
 
 
 def native_stale(proj):
@@ -639,10 +639,7 @@ def run_gui():
         folder_btn.setEnabled(True)
         native = play_cmd(proj, info["disc"])[0]
         play_btn.setEnabled(Path(info["disc"]).exists() and not busy and not cur.get("native_proc"))
-        if is_wince(info):
-            play_btn.setText("⛔  Windows CE game: can't play yet")
-            play_btn.setToolTip(WINCE_NOTE % info["title"])
-        elif native:
+        if native:
             play_btn.setText("▶  Play")
             play_btn.setToolTip("Play %s (native build)" % info["title"])
         else:
@@ -967,9 +964,9 @@ def run_gui():
         proj, info = cur["proj"], cur["info"]
         if not proj or cur["proc"] or cur.get("native_proc"):
             return
-        if is_wince(info):
-            QMessageBox.information(win, "Dreamcast Studio", WINCE_NOTE % info["title"])
-            return
+        if is_wince(info) and not cur.get("wince_told"):
+            cur["wince_told"] = True
+            log("ℹ " + WINCE_NOTE % info["title"])
         st = project_state(proj)
         if not st["exported"]:
             log("Step 1 of 2: decompiling %s with Ghidra (a few minutes, only the first time) …" % info["title"])

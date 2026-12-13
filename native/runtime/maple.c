@@ -11,7 +11,8 @@
  * interrupt (ISTNRM bit 12) is raised.
  *
  * Port A holds a standard controller. Its buttons come from maple_set_pad() (the SDL front end in
- * M2's next step) or from the M1_PRESS script, e.g. M1_PRESS="start@300:10,a@400"
+ * M2's next step) or from the M1_PRESS script, e.g. M1_PRESS="start@300:10,a@400,rt@500:120"
+ * (rt/lt: the right/left trigger pressed fully)
  * (button @ frame : frames held).
  *
  * Port A's first expansion slot holds a VMU (Visual Memory): memory card, LCD and clock. Its 128 KB
@@ -48,12 +49,13 @@ static unsigned long n_dma, n_frames[256], n_none;
 void maple_set_pad(int port, const Pad *p) { if (port >= 0 && port < 4) pads[port] = *p; }
 
 /* ---- scripted presses: "name@frame[:hold],..." ------------------------------------------------- */
-typedef struct { uint16_t bit; uint64_t from, to; } Press;
+typedef struct { uint32_t bit; uint64_t from, to; } Press;   /* bit 16: right trigger, 17: left trigger */
 static Press script[64];
 static int nscript;
-static const struct { const char *name; uint16_t bit; } bnames[] = {
+static const struct { const char *name; uint32_t bit; } bnames[] = {
     {"c", 1u << 0}, {"b", 1u << 1}, {"a", 1u << 2}, {"start", 1u << 3}, {"up", 1u << 4}, {"down", 1u << 5},
     {"left", 1u << 6}, {"right", 1u << 7}, {"z", 1u << 8}, {"y", 1u << 9}, {"x", 1u << 10}, {"d", 1u << 11},
+    {"rt", 1u << 16}, {"lt", 1u << 17},
 };
 
 void maple_init(void) {
@@ -70,13 +72,24 @@ void maple_init(void) {
     }
 }
 
-static uint16_t pad_buttons(int port) {
-    uint16_t b = pads[port].buttons;
+/* the pad with the M1_PRESS presses of this frame applied (port A only) */
+static Pad pad_now(int port) {
+    Pad p = pads[port];
     if (port == 0) {
         uint64_t f = hw_vblanks();
-        for (int i = 0; i < nscript; i++) if (f >= script[i].from && f < script[i].to) b |= script[i].bit;
+        for (int i = 0; i < nscript; i++) {
+            if (f < script[i].from || f >= script[i].to) continue;
+            if (script[i].bit == 1u << 16) p.rt = 255;
+            else if (script[i].bit == 1u << 17) p.lt = 255;
+            else p.buttons |= (uint16_t)script[i].bit;
+        }
     }
-    return b;
+    return p;
+}
+
+void maple_get_pad(int port, Pad *out) {
+    if (port < 0 || port > 3) port = 0;
+    *out = pad_now(port);
 }
 
 /* ---- device info: 28 data words after the function code ------------------------------------- */
@@ -249,8 +262,8 @@ static void transfer(SH4 *c, uint32_t port, uint32_t recv, uint32_t hdr, uint32_
     case CMD_GET_CONDITION: {
         uint32_t func = rd32(c, data);
         if (func != FUNC_CONTROLLER) { frame_out(c, recv, RESP_BAD_FUNC, sender, me, 0); break; }
-        Pad *p = &pads[port];
-        uint16_t pressed = pad_buttons((int)port);
+        Pad now = pad_now((int)port), *p = &now;
+        uint16_t pressed = p->buttons;
         wr32(c, recv + 4, FUNC_CONTROLLER);
         wr16(c, recv + 8, (uint16_t)~pressed);  /* active low */
         wr8(c, recv + 10, p->rt);

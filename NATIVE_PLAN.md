@@ -262,7 +262,7 @@ Debug aids added: `M1_GDTRACE=<from>,<to>` (every GD-ROM call in those frames, t
 `M1_VOICEDBG=<sample>` prints the voices behind the first loud samples after it; `M1_NODSP=1`;
 the report lists each voice's level, pan, DSP send and envelope, and the DSP output levels.
 
-## Windows CE games (2026-12-13): W1 done, the program runs up to its graphics
+## Windows CE games (2026-12-13): W1, W2, W4 done, Ducati World is playable (no sound, no saves)
 
 About one Dreamcast game in ten boots Microsoft's Windows CE (boot file 0WINCEOS.BIN) and runs as a
 Windows CE program, a PE .EXE (Ducati World: DUCATI.EXE). Running Microsoft's kernel would need the
@@ -270,7 +270,8 @@ SH-4 MMU, its exceptions and thread switching by rte, which the static translati
 Instead the runtime does what the kernel's loader does and stands in for the system DLLs:
 
 - Studio: for these games it decompiles the game's .EXE (biggest SH-4 Windows CE .EXE on the disc,
-  Ghidra's PE loader) instead of the kernel. Play still explains that they cannot be played yet.
+  Ghidra's PE loader) instead of the kernel. Play builds and runs them like any other game; the log
+  says once that sound and saves are not done.
 - Build (native/wince.py): the .EXE as a flat image at its base (exe.bin), wince.txt (base, entry), and
   imports.txt. COREDLL imports are by ordinal only; the names come from the export tables of the DLLs in
   the disc's own 0WINCEOS.BIN (read at build time; nothing of it is kept or run). The translator takes
@@ -290,16 +291,32 @@ Instead the runtime does what the kernel's loader does and stands in for the sys
 - m1_report.txt lists every system function the game called, which have no code yet, and the
   implicit kernel calls.
 
-Ducati World: CRT start, window, reads its first files, then DirectDrawCreate; with no DirectDraw it
-shows an error dialog (COREDLL #690, a dialog box) and ends with TerminateProcess(0).
+- W2 graphics (runtime/d3d.c): DirectX 6 COM objects (IDirectDraw4, IDirectDrawSurface4, IDirect3D3,
+  IDirect3DDevice3, IDirect3DViewport3, IDirect3DTexture2, IDirect3DMaterial3) live in program memory
+  as [vtable][refs][kind][index], each vtable entry a thunk (wince_thunk_fn). Front/back buffers are
+  RGB565 framebuffers in VRAM (0x000000, 0x096000); Flip sets FB_R_* and waits for a VBlank. Surface
+  pixels are host memory (the framebuffer for front/back); Lock hands the program a copy in its heap
+  and Unlock copies it back. Textures go to VRAM (64-bit area 0x258000-0x800000, first-fit, freed on
+  the last Release) as 16-bit scan-order PowerVR textures when they are drawn. Render states become
+  ISP/TSP/TCW words (D3D z-compare mapped onto 1/w), DrawPrimitive/DrawIndexedPrimitive (TL vertices or
+  XYZ through world*view*projection) collect an RList, drawn by render.c at EndScene with the viewport's
+  clear colour (render_set_background). Methods without code return DD_OK and are listed in the report.
+- W4 input (runtime/dinput.c): IDirectInput / IDirectInputDevice2 with one joystick per pad: DIJOYSTATE
+  with lX/lY from the stick and 11 buttons in the controller's bit order without C/Z (0 B, 1 A, 2 Start,
+  3-6 Up Down Left Right, 7 Y, 8 X, 9 right trigger, 10 left trigger as 0-255). Checked on Ducati World
+  (its dialogs and soft reset). maple_get_pad gives the pad with M1_PRESS applied; M1_PRESS now knows
+  rt/lt. \Device\... paths open as dummy driver handles.
+
+Ducati World: title, menus, bike and track choice and races work (3D track, bikes, HUD); right trigger
+(key W) is the throttle. It asks for a VMU and can continue without one.
 
 Next steps:
-- W2 graphics: DirectDraw (IDirectDraw/surfaces, Flip, Lock for 2D) and Direct3D immediate mode
-  (the game finds "a hardware Direct3D device"), drawn with the M3 software renderer into the window.
-  COM objects are guest memory with vtables of thunks (wince_thunk). Biggest step.
-- W3 sound: DirectSound buffers mixed into the audio output. W4 input: DirectInputX / MapleDev on the
-  keyboard and gamepads. W5: threads (CreateThread on the coroutines of threads.c), the unnamed
-  COREDLL ordinals (#690 dialog, ...), resources, saves (VMU through MapleDev / files).
+- W3 sound: DirectSound buffers mixed into the audio output (Ducati: DirectSoundCreate fails now, the
+  game carries on silently).
+- W5: VMU saves through MapleDev (MapleEnumerateDevices returns nothing now), threads (CreateThread on
+  the coroutines of threads.c), the unnamed COREDLL ordinals (#690 dialog, ...), resources.
+- Direct3D left for later: lighting states (Get/SetLightState are logged), lines/points, fog, VQ and
+  palette textures, mipmaps, z-buffer surfaces beyond "attached".
 
 ## M3/M4 decision (2026-12-13)
 

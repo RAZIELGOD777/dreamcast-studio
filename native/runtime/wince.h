@@ -23,4 +23,6 @@ uint32_t wce_time_ms(SH4 *c);
 uint32_t wince_thunk_fn(const char *dll, const char *name, void (*fn)(SH4 *c), uint32_t ret);
 void wce_DirectDrawCreate(SH4 *c);          /* d3d.c */
 void d3d_report(FILE *out);
+void wce_DirectInputCreateW(SH4 *c);
+void dinput_report(FILE *out);
 #endif
