@@ -287,7 +287,8 @@ class Translator:
         if not r:
             return None
         body, slots, labels, tables, jmp_guess, _ = r
-        order = sorted(a for a in body if a not in slots or self._standalone(a, body, slots))
+        # the entry is always emitted, even when it is also the delay slot of a branch in the body
+        order = sorted(a for a in body if a == entry or a not in slots or self._standalone(a, body, slots))
         emitted = set(order)
         L = []
         w = L.append

@@ -142,6 +142,18 @@ def play_cmd(proj, disc):
     return None, None
 
 
+def is_wince(info):
+    """Windows CE games boot Microsoft's kernel (0WINCEOS.BIN) and run a .EXE under it; the native runtime has
+    no MMU / Windows CE support yet, so they cannot be played natively."""
+    return str(info.get("boot", "")).upper() == "0WINCEOS.BIN"
+
+
+WINCE_NOTE = ("%s is a Windows CE game: the disc boots Microsoft's Windows CE kernel (0WINCEOS.BIN), which "
+              "then runs the game as a Windows program (.EXE). Dreamcast Studio's native runtime does not support "
+              "Windows CE yet (it needs the SH-4 MMU and the Windows CE system), so this game cannot be played. "
+              "You can still decompile it and export the code.")
+
+
 def native_stale(proj):
     """True when the native build predates the runtime or translator: fixes made since need a rebuild."""
     exe = proj / "native" / "m1" / ("game_m1.exe" if WINDOWS else "game_m1")
@@ -570,7 +582,10 @@ def run_gui():
         folder_btn.setEnabled(True)
         native = play_cmd(proj, info["disc"])[0]
         play_btn.setEnabled(Path(info["disc"]).exists() and not busy and not cur.get("native_proc"))
-        if native:
+        if is_wince(info):
+            play_btn.setText("⛔  Windows CE game: can't play yet")
+            play_btn.setToolTip(WINCE_NOTE % info["title"])
+        elif native:
             play_btn.setText("▶  Play")
             play_btn.setToolTip("Play %s (native build)" % info["title"])
         else:
@@ -894,6 +909,9 @@ def run_gui():
     def play():
         proj, info = cur["proj"], cur["info"]
         if not proj or cur["proc"] or cur.get("native_proc"):
+            return
+        if is_wince(info):
+            QMessageBox.information(win, "Dreamcast Studio", WINCE_NOTE % info["title"])
             return
         st = project_state(proj)
         if not st["exported"]:
