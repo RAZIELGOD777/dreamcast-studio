@@ -13,6 +13,7 @@
 #include "sh4rt.h"
 #include "rt.h"
 #include "m1.h"
+#include "wince.h"
 #include "maple.h"
 #include "display.h"
 
@@ -194,6 +195,12 @@ void sh4_call(SH4 *c, uint32_t target) {
     ring[ring_pos++ % RING] = a;
     if (g_timeout) m1_stop(c, "time limit reached", a);
     if (c->cycles >= g_next_event) hw_event(c);
+    if (a >= THUNK_BASE && a < THUNK_END) {          /* Windows CE games: a system function */
+        wince_api(c, a);
+        c->pc = c->pr;
+        return;
+    }
+    if (a >= 0xF0000000u && wince_implicit(c, a)) return;
     if (a >= HLE_BASE && a < HLE_BASE + 0x100) {      /* BIOS syscall vectors */
         hle_syscall(c, a);
         c->pc = c->pr;
@@ -287,6 +294,8 @@ void m1_frame(SH4 *c) {
 void sh4_resume(SH4 *c, uint32_t pc) {
     uint32_t a = canon_(pc);
     if (a == IRQ_RET) return;       /* an exception return reached from deeper down: unwind to sh4_check_irq */
+    if (a >= THUNK_BASE && a < THUNK_END) { wince_api(c, a); c->pc = c->pr; return; }
+    if (a >= 0xF0000000u && wince_implicit(c, a)) return;
     check_program(c, a);
     int k = fn_index(a);
     if (k >= 0) { g_fns[k].fn(c); return; }
@@ -384,7 +393,7 @@ static void irq_report(FILE *out, SH4 *c) {
 }
 
 void sh4_check_irq(SH4 *c) {
-    if (in_irq || (c->sr & SR_BL)) return;
+    if (in_irq || (c->sr & SR_BL) || g_wince) return;     /* Windows CE games: no kernel to take interrupts */
     uint32_t evt;
     int level = holly_level(&evt);
     if (!level || level <= (int)((c->sr >> 4) & 15)) return;
@@ -481,6 +490,7 @@ void m1_stop(SH4 *c, const char *why, uint32_t at) {
         threads_report(out);
         fprintf(out, "\n");
         hle_report(out);
+        wince_report(out);
         fprintf(out, "\n");
         hw_report(out);
     }
@@ -522,6 +532,18 @@ int main(int argc, char **argv) {
     hw_init();
     maple_init();
     hle_init(g_dir);
+
+    if (wince_init(g_dir)) {
+        /* a Windows CE game: no BIOS boot; the runtime loads the program and stands in for the system */
+        SH4 *c = &g_cpu;
+        memset(c, 0, sizeof *c);
+        select_prog(0);
+        signal(SIGALRM, on_alarm);
+        if (seconds > 0) alarm((unsigned)seconds);
+        fprintf(stderr, "M1: %u functions translated; running %d s\n", g_nfns, seconds);
+        wince_start(c);
+        m1_stop(c, "the program returned", c->pc);
+    }
 
     /* RAM as the BIOS leaves it: IP.BIN at 8C008000, the boot program at 8C010000, syscall vectors */
     load("ip.bin", 0x8C008000u, 0x8000);

@@ -200,9 +200,9 @@ def is_wince(info):
 
 
 WINCE_NOTE = ("%s is a Windows CE game: the disc boots Microsoft's Windows CE kernel (0WINCEOS.BIN), which "
-              "then runs the game as a Windows program (.EXE). Dreamcast Studio's native runtime does not support "
-              "Windows CE yet (it needs the SH-4 MMU and the Windows CE system), so this game cannot be played. "
-              "You can still decompile it and export the code.")
+              "then runs the game as a Windows program (.EXE). Windows CE support in the native runtime is being "
+              "built: the game's program already starts, but its graphics (DirectDraw / Direct3D), sound and "
+              "controls are not done yet, so it cannot be played yet. You can decompile it and export the code.")
 
 
 def native_stale(proj):

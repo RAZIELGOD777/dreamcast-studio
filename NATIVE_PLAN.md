@@ -262,6 +262,45 @@ Debug aids added: `M1_GDTRACE=<from>,<to>` (every GD-ROM call in those frames, t
 `M1_VOICEDBG=<sample>` prints the voices behind the first loud samples after it; `M1_NODSP=1`;
 the report lists each voice's level, pan, DSP send and envelope, and the DSP output levels.
 
+## Windows CE games (2026-12-13): W1 done, the program runs up to its graphics
+
+About one Dreamcast game in ten boots Microsoft's Windows CE (boot file 0WINCEOS.BIN) and runs as a
+Windows CE program, a PE .EXE (Ducati World: DUCATI.EXE). Running Microsoft's kernel would need the
+SH-4 MMU, its exceptions and thread switching by rte, which the static translation does not suit.
+Instead the runtime does what the kernel's loader does and stands in for the system DLLs:
+
+- Studio: for these games it decompiles the game's .EXE (biggest SH-4 Windows CE .EXE on the disc,
+  Ghidra's PE loader) instead of the kernel. Play still explains that they cannot be played yet.
+- Build (native/wince.py): the .EXE as a flat image at its base (exe.bin), wince.txt (base, entry), and
+  imports.txt. COREDLL imports are by ordinal only; the names come from the export tables of the DLLs in
+  the disc's own 0WINCEOS.BIN (read at build time; nothing of it is kept or run). The translator takes
+  the image at its own base (0x00010000).
+- Runtime (runtime/wince.c): the program's memory slot 0x00000000-0x01FFFFFF is a host buffer (g_vm,
+  a second fast path in rd/wr). Import slots point at THUNK_BASE + 4n; sh4_call hands those to the C
+  function written for that import. Calling convention: r4-r7, then the stack after a 16-byte home
+  area; doubles in dr4/dr6, results r0 / fr0 / dr0. Implicit kernel calls (jumps to
+  0xFFFFFE01 - ((set << 8) | method) * 2) are decoded too (set 2 method 2 = TerminateProcess).
+  No Dreamcast interrupts are delivered (no kernel). Virtual time: 200 MHz cycles; Sleep and waits
+  advance it.
+- Written: memory (Local/Heap/Virtual, first-fit heap 0x00400000-0x01C00000), C strings, printf family
+  (the game's format strings and va_lists), compiler helpers (_divls, _muld, _itos ...), maths, time,
+  files (CreateFileW on \CD-ROM\... and the game's folder read the disc's ISO 9660 from disc.img; other
+  paths go to native/m1/wce_files), FindFirstFile, events and mutexes (one thread), windows and messages
+  (the window procedure is called through wince_call), registry in memory.
+- m1_report.txt lists every system function the game called, which have no code yet, and the
+  implicit kernel calls.
+
+Ducati World: CRT start, window, reads its first files, then DirectDrawCreate; with no DirectDraw it
+shows an error dialog (COREDLL #690, a dialog box) and ends with TerminateProcess(0).
+
+Next steps:
+- W2 graphics: DirectDraw (IDirectDraw/surfaces, Flip, Lock for 2D) and Direct3D immediate mode
+  (the game finds "a hardware Direct3D device"), drawn with the M3 software renderer into the window.
+  COM objects are guest memory with vtables of thunks (wince_thunk). Biggest step.
+- W3 sound: DirectSound buffers mixed into the audio output. W4 input: DirectInputX / MapleDev on the
+  keyboard and gamepads. W5: threads (CreateThread on the coroutines of threads.c), the unnamed
+  COREDLL ordinals (#690 dialog, ...), resources, saves (VMU through MapleDev / files).
+
 ## M3/M4 decision (2026-12-13)
 
 M3 and M4 are written from scratch: our own PowerVR2 renderer and AICA mixer, so the repository stays

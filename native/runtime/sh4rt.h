@@ -30,6 +30,9 @@ typedef struct SH4 {
 #define FPSCR_FR 0x00200000u
 
 extern uint8_t *g_ram;          /* 16 MB main RAM */
+extern uint8_t *g_vm;           /* Windows CE games: the program's memory, 0x00000000-0x01FFFFFF (else NULL) */
+#define VM_SIZE 0x02000000u
+#define IS_VM(a) (g_vm && (a) < VM_SIZE)
 
 /* ---- memory --------------------------------------------------------------------------- */
 uint32_t hw_rd(SH4 *c, uint32_t a, int size);
@@ -41,26 +44,32 @@ void hw_wr(SH4 *c, uint32_t a, uint32_t v, int size);
 
 static inline uint32_t rd8(SH4 *c, uint32_t a) {
     if (IS_RAM(a)) return g_ram[RAM_OFF(a)];
+    if (IS_VM(a)) return g_vm[a];
     return hw_rd(c, a, 1);
 }
 static inline uint32_t rd16(SH4 *c, uint32_t a) {
     if (IS_RAM(a)) { uint16_t v; memcpy(&v, g_ram + RAM_OFF(a), 2); return v; }
+    if (IS_VM(a)) { uint16_t v; memcpy(&v, g_vm + a, 2); return v; }
     return hw_rd(c, a, 2);
 }
 static inline uint32_t rd32(SH4 *c, uint32_t a) {
     if (IS_RAM(a)) { uint32_t v; memcpy(&v, g_ram + RAM_OFF(a), 4); return v; }
+    if (IS_VM(a)) { uint32_t v; memcpy(&v, g_vm + a, 4); return v; }
     return hw_rd(c, a, 4);
 }
 static inline void wr8(SH4 *c, uint32_t a, uint32_t v) {
     if (IS_RAM(a)) { g_ram[RAM_OFF(a)] = (uint8_t)v; return; }
+    if (IS_VM(a)) { g_vm[a] = (uint8_t)v; return; }
     hw_wr(c, a, v & 0xFF, 1);
 }
 static inline void wr16(SH4 *c, uint32_t a, uint32_t v) {
     if (IS_RAM(a)) { uint16_t w = (uint16_t)v; memcpy(g_ram + RAM_OFF(a), &w, 2); return; }
+    if (IS_VM(a)) { uint16_t w = (uint16_t)v; memcpy(g_vm + a, &w, 2); return; }
     hw_wr(c, a, v & 0xFFFF, 2);
 }
 static inline void wr32(SH4 *c, uint32_t a, uint32_t v) {
     if (IS_RAM(a)) { memcpy(g_ram + RAM_OFF(a), &v, 4); return; }
+    if (IS_VM(a)) { memcpy(g_vm + a, &v, 4); return; }
     hw_wr(c, a, v, 4);
 }
 

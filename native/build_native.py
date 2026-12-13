@@ -176,6 +176,19 @@ def main():
         snap.unlink()
     boot = proj / "boot" / meta.get("boot", "1ST_READ.BIN")
     shutil.copyfile(boot, out / "1st_read.bin")
+    # a Windows CE game: the runtime runs its .EXE (the program the studio decompiled), not the kernel it boots
+    wce = None
+    if boot.name.upper() == "0WINCEOS.BIN":
+        exe_name = meta.get("game_exe")
+        if not exe_name or not (proj / "boot" / exe_name).is_file():
+            sys.exit("This is a Windows CE game: decompile it in the studio first (that finds its .EXE)")
+        sys.path.insert(0, str(HERE))
+        import wince
+        wce = wince.prepare(proj / "boot" / exe_name, boot, out)
+        print("  Windows CE program %s: base %08x, entry %08x, %d imports"
+              % (exe_name, wce.base, wce.entry, len(wce.imports())))
+    elif (out / "wince.txt").exists():
+        (out / "wince.txt").unlink()
     if not args.no_disc:
         export_disc(meta["disc"], out)
 
@@ -183,7 +196,9 @@ def main():
     # its Ghidra export in native/progs/<NAME>/decomp); a loader's patches come back from the run as snap_<NAME>
     progs = [{"name": boot.name.upper(), "file": boot, "functions": proj / "decomp" / "functions.json",
               "extra": proj / "native" / "extra_entries.txt", "hooks": proj / "native" / "hooks.txt"}]
-    for d in sorted((proj / "native" / "progs").glob("*")):
+    if wce:
+        progs[0].update(name=meta["game_exe"].upper(), file=out / "exe.bin", base=wce.base)
+    for d in ([] if wce else sorted((proj / "native" / "progs").glob("*"))):
         bins = [b for b in d.glob("*.BIN") if b.is_file()] if d.is_dir() else []
         if bins and (d / "decomp" / "functions.json").exists():
             progs.append({"name": bins[0].name.upper(), "file": bins[0], "functions": d / "decomp" / "functions.json",
@@ -220,8 +235,9 @@ def main():
         image = snap if snap.exists() else p["file"]
         data = image.read_bytes()
         (out / ("prog_%s.bin" % tag)).write_bytes(data)
+        base = p.get("base", 0x8C010000)
         cmd = [sys.executable, "-I", str(HERE / "sh4c.py"), str(image), str(p["functions"]), str(gen / tag),
-               "--tag", tag, "--extra", str(p["extra"]), "--hooks", str(p["hooks"])]
+               "--tag", tag, "--extra", str(p["extra"]), "--hooks", str(p["hooks"]), "--base", "0x%08x" % base]
         if i == 0:
             cmd += ["--interp", str(gen)]
         if args.trace:
@@ -232,8 +248,8 @@ def main():
         words = [int.from_bytes(data[k:k + 4], "little") for k in range(0, 1024, 4)]
         table.append("extern const FnEntry g_fns_%s[]; extern const unsigned g_nfns_%s;" % (tag, tag))
         table.append("static const uint32_t head_%s[256] = {%s};" % (tag, ",".join("0x%08xu" % w for w in words)))
-        rows.append('  {"%s", "prog_%s.bin", 0x8C010000u, %du, head_%s, g_fns_%s, &g_nfns_%s},'
-                    % (p["name"], tag, len(data), tag, tag, tag))
+        rows.append('  {"%s", "prog_%s.bin", 0x%08xu, %du, head_%s, g_fns_%s, &g_nfns_%s},'
+                    % (p["name"], tag, base, len(data), tag, tag, tag))
     table += ["const Program g_progs[] = {"] + rows + ["};", "const unsigned g_nprogs = %d;" % len(progs)]
     (gen / "programs.c").write_text("\n".join(table) + "\n")
     print("  translated %d program(s) in %.1f s" % (len(progs), time.time() - t0))
