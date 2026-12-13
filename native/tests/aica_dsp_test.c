@@ -8,6 +8,7 @@ char g_dir[1024] = ".";
 uint64_t g_next_event;
 uint32_t hw_get(uint32_t a) { (void)a; return 0; }
 void hw_set(uint32_t a, uint32_t v) { (void)a; (void)v; }
+void hle_cdda_sample(int16_t out[2]) { out[0] = out[1] = 0; }
 /* one program step from its fields */
 static void step(int st, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
     uint32_t b = 0x3400 + st * 16; W16(b, w0); W16(b + 4, w1); W16(b + 8, w2); W16(b + 12, w3);

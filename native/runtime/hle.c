@@ -18,6 +18,8 @@ static FILE *disc;
 typedef struct { int num; uint32_t lba, sectors; int data; } Track;
 static Track tracks[100];
 static int ntracks;
+static char g_disc_dir[1100];
+static void cd_debug_play(void);         /* where disc.img and the audio tracks are */
 
 /* ---- notes for the report ---------------------------------------------------------------------- */
 #define NOTES 400
@@ -41,6 +43,7 @@ static const char *vec_name[8] = {"SYSINFO (8C0000B0)", "FONTROM (8C0000B4)", "F
 
 void hle_init(const char *dir) {
     char p[1200];
+    snprintf(g_disc_dir, sizeof g_disc_dir, "%s", dir);
     snprintf(p, sizeof p, "%s/disc.img", dir);
     disc = fopen(p, "rb");
     if (!disc) fprintf(stderr, "M1: no disc.img: GD-ROM reads will fail\n");
@@ -55,6 +58,17 @@ void hle_init(const char *dir) {
         }
         fclose(f);
     }
+}
+
+static void cd_play(uint32_t start, uint32_t end, uint32_t repeat);
+/* M1_CDPLAY=<track>: play that audio track from the start, for ever (checking the CD audio path);
+ * it starts at the game's first GD-ROM command that is not INIT, since INIT stops CD audio */
+static void cd_debug_play(void) {
+    const char *e = getenv("M1_CDPLAY");
+    if (!e) return;
+    for (int k = 0; k < ntracks; k++)
+        if (tracks[k].num == atoi(e) && !tracks[k].data)
+            cd_play(tracks[k].lba + 150, tracks[k].lba + tracks[k].sectors + 150, 15);
 }
 
 void hle_install_vectors(void) {
@@ -85,6 +99,88 @@ static int read_sectors(SH4 *c, uint32_t fad, uint32_t count, uint32_t dst) {
     }
     sectors_read += count;
     return 0;
+}
+
+/* ---- CD audio --------------------------------------------------------------------------------------
+ * PLAY (by tracks) and PLAY2 (by FAD) stream a range of an audio track (trackNN.raw, raw 2352-byte
+ * sectors the build exported) into the AICA's CD inputs, 588 stereo samples a sector at 44.1 kHz,
+ * repeating as asked (15: for ever). PAUSE, RELEASE (resume), STOP, SEEK and INIT stop or hold it. */
+enum { CD_STOPPED, CD_PLAYING, CD_PAUSED, CD_DONE };
+static int cd_state = CD_STOPPED, cd_track = -1, cd_repeat;
+static uint32_t cd_fad, cd_start, cd_end;            /* current, first and one past the last sector (FAD) */
+static int16_t cd_buf[588 * 2];
+static int cd_at = 588;                              /* next sample in cd_buf; 588 = load a sector */
+static FILE *cd_file;
+static int cd_file_track = -1;
+static unsigned long cd_plays, cd_sectors;
+
+static Track *track_at(uint32_t lba) {
+    for (int k = 0; k < ntracks; k++)
+        if (lba >= tracks[k].lba && lba < tracks[k].lba + tracks[k].sectors) return &tracks[k];
+    return NULL;
+}
+
+static int cd_load(void) {
+    Track *t = track_at(cd_fad - 150);
+    if (!t || t->data) return 0;
+    if (cd_file_track != t->num) {
+        if (cd_file) fclose(cd_file);
+        char p[1200];
+        snprintf(p, sizeof p, "%s/track%02d.raw", g_disc_dir, t->num);
+        cd_file = fopen(p, "rb");
+        cd_file_track = t->num;
+        if (!cd_file) hle_note("CD audio: no %s (rebuild with the disc to export it)", p);
+    }
+    cd_track = t->num;
+    memset(cd_buf, 0, sizeof cd_buf);
+    if (cd_file && fseeko(cd_file, (off_t)(cd_fad - 150 - t->lba) * 2352, SEEK_SET) == 0)
+        if (fread(cd_buf, 1, sizeof cd_buf, cd_file) != sizeof cd_buf) memset(cd_buf, 0, sizeof cd_buf);
+    cd_sectors++;
+    return 1;
+}
+
+/* one stereo sample of CD audio, at 44.1 kHz; silence unless playing */
+void hle_cdda_sample(int16_t out[2]) {
+    out[0] = out[1] = 0;
+    if (cd_state != CD_PLAYING) return;
+    if (cd_at >= 588) {
+        if (cd_fad >= cd_end) {
+            if (cd_repeat == 15 || cd_repeat-- > 0) cd_fad = cd_start;
+            else { cd_state = CD_DONE; return; }
+        }
+        if (!cd_load()) { cd_state = CD_DONE; return; }
+        cd_fad++;
+        cd_at = 0;
+    }
+    out[0] = cd_buf[cd_at * 2]; out[1] = cd_buf[cd_at * 2 + 1];
+    cd_at++;
+}
+
+static void cd_play(uint32_t start, uint32_t end, uint32_t repeat) {
+    cd_start = cd_fad = start; cd_end = end > start ? end : start + 1;
+    cd_repeat = (int)(repeat & 15); cd_at = 588;
+    cd_state = CD_PLAYING; cd_plays++;
+    Track *t = track_at(start - 150);
+    cd_track = t ? t->num : -1;
+    hle_note("CD audio: play FAD %u-%u (track %d), repeat %u", start, end, cd_track, repeat);
+}
+
+/* GETSCD: format 0 (all, 100 bytes) or 1 (Q channel, 14 bytes): audio status, then position */
+static void get_scd(SH4 *c, uint32_t format, uint32_t buf) {
+    static const uint8_t status[4] = {0x15, 0x11, 0x12, 0x13};   /* none, playing, paused, completed */
+    uint32_t len = format == 0 ? 100 : 14;
+    for (uint32_t i = 0; i < len; i++) wr8(c, buf + i, 0);
+    wr8(c, buf + 1, status[cd_state]);
+    wr8(c, buf + 2, (uint8_t)(len >> 8)); wr8(c, buf + 3, (uint8_t)len);
+    if (format == 1 && cd_track > 0) {
+        Track *t = track_at(cd_fad - 150);
+        uint32_t rel = t ? cd_fad - 150 - t->lba : 0;
+        wr8(c, buf + 4, 0x01);                                  /* control: audio, ADR 1 */
+        wr8(c, buf + 5, (uint8_t)cd_track);
+        wr8(c, buf + 6, 1);                                     /* index */
+        wr8(c, buf + 7, (uint8_t)(rel >> 16)); wr8(c, buf + 8, (uint8_t)(rel >> 8)); wr8(c, buf + 9, (uint8_t)rel);
+        wr8(c, buf + 11, (uint8_t)(cd_fad >> 16)); wr8(c, buf + 12, (uint8_t)(cd_fad >> 8)); wr8(c, buf + 13, (uint8_t)cd_fad);
+    }
 }
 
 /* ---- GD-ROM ----------------------------------------------------------------------------------- */
@@ -128,8 +224,22 @@ static uint32_t gd_cmd(SH4 *c, uint32_t cmd, uint32_t par) {
     }
     case 18: toc(c, 0, rd32(c, par + 4)); break;           /* GETTOC */
     case 19: toc(c, rd32(c, par), rd32(c, par + 4)); break; /* GETTOC2 (area, buffer) */
-    case 24: case 22: case 23: case 27: case 29: case 33: break; /* INIT, PAUSE, RELEASE, SEEK, NOP, STOP */
-    case 20: case 21: hle_note("CD audio play requested (not in M1)"); break;
+    case 20: {                                             /* PLAY: first track, last track, repeat */
+        uint32_t a = rd32(c, par), b = rd32(c, par + 4), r = rd32(c, par + 8), s0 = 0, e0 = 0;
+        for (int k = 0; k < ntracks; k++) {
+            if (tracks[k].num == (int)a) s0 = tracks[k].lba + 150;
+            if (tracks[k].num == (int)b) e0 = tracks[k].lba + tracks[k].sectors + 150;
+        }
+        if (s0 && e0) cd_play(s0, e0, r);
+        else hle_note("CD audio: play tracks %u-%u: not on the disc", a, b);
+        break;
+    }
+    case 21: cd_play(rd32(c, par), rd32(c, par + 4), rd32(c, par + 8)); break;   /* PLAY2: FADs, repeat */
+    case 22: if (cd_state == CD_PLAYING) cd_state = CD_PAUSED; break;             /* PAUSE */
+    case 23: if (cd_state == CD_PAUSED) cd_state = CD_PLAYING; break;             /* RELEASE */
+    case 24: case 27: case 33: cd_state = CD_STOPPED; break;                     /* INIT, SEEK, STOP */
+    case 29: break;                                                               /* NOP */
+    case 34: get_scd(c, rd32(c, par), rd32(c, par + 8)); break;                  /* GETSCD */
     case 35: {                                             /* GETSES */
         uint32_t buf = rd32(c, par + 8);
         for (int i = 0; i < 6; i++) wr8(c, buf + i, 0);
@@ -145,6 +255,8 @@ static uint32_t gd_cmd(SH4 *c, uint32_t cmd, uint32_t par) {
         hle_note("GD command %u (params at %08X) not handled", cmd, par);
         break;
     }
+    static int debug_started;
+    if (!debug_started && cmd != 24) { debug_started = 1; cd_debug_play(); }
     last_req = req_id++;
     req_done = 1;
     return last_req;
@@ -164,7 +276,8 @@ static void gdrom(SH4 *c) {
     }
     case 2: R(0) = 0; break;                                  /* EXEC_SERVER */
     case 3: R(0) = 0; break;                                  /* INIT_SYSTEM */
-    case 4: wr32(c, R(4), 1); wr32(c, R(4) + 4, 0x80); R(0) = 0; break; /* GET_DRV_STAT: paused, GD-ROM */
+    case 4:                                                   /* GET_DRV_STAT: paused or playing, GD-ROM */
+        wr32(c, R(4), cd_state == CD_PLAYING ? 3 : 1); wr32(c, R(4) + 4, 0x80); R(0) = 0; break;
     case 5: R(0) = 0; break;                                  /* G1_DMA_END */
     case 6: case 7: case 14: case 15: R(0) = 0; break;        /* DMA/PIO transfer requests */
     case 8: case 9: case 12: R(0) = 0; break;                 /* ABORT_CMD, RESET, READ_ABORT */
@@ -229,6 +342,8 @@ void hle_report(FILE *out) {
     for (int v = 0; v < 8; v++)
         for (int k = 0; k < 32; k++)
             if (n_sys[v][k]) fprintf(out, "  %-22s fn %2d: %lu\n", vec_name[v], k, n_sys[v][k]);
+    fprintf(out, "CD audio: %lu plays, %lu sectors streamed, %s\n", cd_plays, cd_sectors,
+            (const char *[]){"stopped", "playing", "paused", "finished"}[cd_state]);
     fprintf(out, "GD-ROM commands:");
     for (int k = 0; k < 48; k++) if (n_cmd[k]) fprintf(out, " %d x%lu", k, n_cmd[k]);
     fprintf(out, "   sectors read: %lu\n", sectors_read);

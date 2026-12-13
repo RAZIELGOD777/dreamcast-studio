@@ -28,6 +28,12 @@ class Track:
     def __repr__(self):
         return "Track(%d lba=%d %s %d %s)" % (self.number, self.lba, self.kind, self.sector_size, self.path.name)
 
+    def read_audio(self, first, count):
+        """count sectors of an audio track as 2352-byte CD audio: 16-bit little-endian stereo."""
+        with open(self.path, "rb") as f:
+            f.seek(self.offset + first * self.sector_size)
+            return f.read(count * self.sector_size)
+
     def read_user(self, first, count):
         """User data (2048 bytes each) of count sectors, starting count sectors into the track."""
         out = bytearray()
@@ -236,8 +242,8 @@ class Chd:
         base_len = int.from_bytes(src[ecc_bytes:ecc_bytes + clen_bytes], "big")
         hdr = ecc_bytes + clen_bytes
         if codec == b"cdfl":
-            # FLAC is only used for audio; data sectors never need it here
-            return bytes(self.hunkbytes)
+            # audio: FLAC frames from the hunk's first byte (no header, no length field)
+            return self._flac_hunk(src)
         sectors = self._base(codec, src[hdr:hdr + base_len], frames * CD_SECTOR)
         if len(sectors) < frames * CD_SECTOR:
             raise DiscError("CHD: a hunk did not decompress completely")
@@ -246,10 +252,53 @@ class Chd:
             out[i * CD_FRAME:i * CD_FRAME + CD_SECTOR] = sectors[i * CD_SECTOR:(i + 1) * CD_SECTOR]
         return bytes(out)
 
+    def _flac_hunk(self, src):
+        """A cdfl hunk: raw FLAC frames (44.1 kHz stereo 16-bit) then the zlib'd subcode, which is skipped.
+        Decoded with the flac or ffmpeg program; sector bytes come back big-endian, as CHD stores audio."""
+        frames = self.frames_per_hunk
+        nsamp = frames * CD_SECTOR // 4
+        block = frames * CD_SECTOR // 4
+        while block > 4096:
+            block //= 2
+        info = struct.pack(">HH", block, block) + b"\0" * 6
+        bits = (44100 << 44) | (1 << 41) | (15 << 36) | nsamp     # rate 20, channels-1 3, bps-1 5, samples 36
+        info += bits.to_bytes(8, "big") + b"\0" * 16
+        stream = b"fLaC" + bytes([0x80, 0, 0, 34]) + info + src
+        pcm = _run_flac(stream)
+        if pcm is None:
+            return bytes(self.hunkbytes)
+        pcm = pcm[:nsamp * 4].ljust(nsamp * 4, b"\0")
+        be = bytearray(len(pcm))
+        be[0::2], be[1::2] = pcm[1::2], pcm[0::2]                   # little -> big endian
+        out = bytearray(self.hunkbytes)
+        for i in range(frames):
+            out[i * CD_FRAME:i * CD_FRAME + CD_SECTOR] = be[i * CD_SECTOR:(i + 1) * CD_SECTOR]
+        return bytes(out)
+
     def frame(self, n):
         h, i = divmod(n, self.frames_per_hunk)
         d = self.hunk(h)
         return d[i * CD_FRAME:(i + 1) * CD_FRAME]
+
+
+_flac_tool = None
+
+
+def _run_flac(stream):
+    """Decode a FLAC stream to raw little-endian 16-bit PCM with whichever decoder is installed."""
+    global _flac_tool
+    import shutil
+    import subprocess
+    if _flac_tool is None:
+        _flac_tool = shutil.which("flac") and "flac" or shutil.which("ffmpeg") and "ffmpeg" or ""
+    if _flac_tool == "flac":
+        cmd = ["flac", "-d", "-s", "-F", "-c", "--force-raw-format", "--endian=little", "--sign=signed", "-"]
+    elif _flac_tool == "ffmpeg":
+        cmd = ["ffmpeg", "-v", "quiet", "-f", "flac", "-i", "pipe:0", "-f", "s16le", "pipe:1"]
+    else:
+        return None
+    r = subprocess.run(cmd, input=stream, capture_output=True)
+    return r.stdout or None
 
 
 class ChdTrack:
@@ -270,6 +319,15 @@ class ChdTrack:
             fr = self.chd.frame(self.chd_frame + first + i)
             out += fr[skip:skip + 2048]
         return bytes(out)
+
+    def read_audio(self, first, count):
+        """count sectors of an audio track as 2352-byte CD audio: 16-bit little-endian stereo."""
+        out = bytearray()
+        for i in range(count):
+            out += self.chd.frame(self.chd_frame + first + i)[:CD_SECTOR]
+        swapped = bytearray(len(out))
+        swapped[0::2], swapped[1::2] = out[1::2], out[0::2]            # CHD keeps audio big-endian
+        return bytes(swapped)
 
 
 class Disc:

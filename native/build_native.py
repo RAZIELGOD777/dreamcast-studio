@@ -5,6 +5,7 @@ usage: python3 native/build_native.py <project dir> [--run SECONDS] [--no-disc] 
 Writes everything under <project>/native/m1/ (never committed: Projects/ is ignored):
   ip.bin, 1st_read.bin   the boot files, loaded at 8C008000 / 8C010000
   disc.img, toc.txt      the high-density area as flat 2048-byte sectors (sparse), and the tracks
+  trackNN.raw            each high-density audio track, raw CD audio (for the game's CD music)
   gen/                   translated C (sh4c.py)
   game_m1                the executable;  m1_report.txt after a run
   ../game                a launcher the studio's Play button uses (window, sound, no time limit)
@@ -37,6 +38,16 @@ def export_disc(disc_path, out):
     with open(toc, "w") as f:
         for t in d.tracks:
             f.write("%d %d %d %s\n" % (t.number, t.lba, t.sectors, t.kind))
+    # audio tracks in the high-density area, for CD audio playback: raw 2352-byte sectors, little-endian
+    for t in d.tracks:
+        raw = out / ("track%02d.raw" % t.number)
+        if t.kind != "audio" or t.lba < HD or (raw.exists() and stamp.exists() and stamp.read_text() == src
+                                                and raw.stat().st_size == t.sectors * 2352):
+            continue
+        with open(raw, "wb") as f:
+            for at in range(0, t.sectors, 1024):
+                f.write(t.read_audio(at, min(1024, t.sectors - at)))
+        print("  %s: CD audio track, %d sectors" % (raw.name, t.sectors))
     if img.exists() and stamp.exists() and stamp.read_text() == src:
         return
     t0 = time.time()

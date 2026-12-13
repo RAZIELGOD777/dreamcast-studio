@@ -683,6 +683,7 @@ int aica_audio_take(int16_t *out, int max) {
  * ring position, which drops by one each sample. Ring words are 16-bit floats unless NOFL. */
 static int32_t d_temp[128], d_mems[32], d_mixs[16], d_efreg[16];
 static int32_t d_memval[4];
+static int32_t d_exts[2];                 /* the CD audio inputs this sample */
 static int32_t d_frc, d_yreg, d_adrs;
 static uint32_t d_dec;
 static int d_last = -1;               /* last step with any bits set (-1: no program) */
@@ -744,7 +745,8 @@ static void dsp_run(void) {
         int32_t in;
         if (ira < 0x20) in = d_mems[ira];
         else if (ira < 0x30) in = d_mixs[ira - 0x20] << 4;           /* 20-bit sends -> 24-bit */
-        else in = 0;                                                /* EXTS: CD audio, not played */
+        else if (ira < 0x32) in = d_exts[ira - 0x30] << 8;           /* EXTS: CD audio, 16-bit */
+        else in = 0;
         in = sx24(in);
         /* a ring read two steps ago lands in MEMS now */
         if (iwt) { d_mems[iwa] = d_memval[st & 3]; if (ira == iwa) in = d_memval[st & 3]; }
@@ -827,7 +829,22 @@ static void voices_tick(void) {
         }
         voice_advance(ch, v);
     }
+    /* CD audio comes in as EXTS 0/1 (left, right): to the DSP, and mixed by EFSDL/EFPAN 16 and 17 */
+    int16_t cd[2];
+    hle_cdda_sample(cd);
     if (!mixing) return;
+    d_exts[0] = cd[0]; d_exts[1] = cd[1];
+    for (int i = 0; i < 2; i++) {
+        if (!cd[i]) continue;
+        uint32_t ef = R16(0x2000 + (16 + i) * 4), lvl = (ef >> 8) & 15, pan = ef & 0x1F;
+        static int forced = -1;                      /* M1_CDPLAY: a driver that keeps CD muted gets it at full level */
+        if (forced < 0) forced = getenv("M1_CDPLAY") != NULL;
+        if (!lvl && forced) { lvl = 15; if (!ef) pan = i ? 0x1F : 0x0F; }
+        if (!lvl) continue;
+        float x = (float)cd[i] * gain_send[lvl], pl = 1, pr = 1, a = gain_pan[pan & 15];
+        if (pan & 0x10) pl = a; else pr = a;
+        L += x * pl; R += x * pr;
+    }
     if (d_last >= 0 || d_dirty) {
         dsp_run();
         for (int i = 0; i < 16; i++) {
@@ -1028,6 +1045,7 @@ void aica_report(FILE *out) {
             "%llu samples, %lu key-ons, DSP %d steps (ran %lu samples); SH-4 -> ARM commands %lu, ARM -> SH-4 interrupts %lu\n",
             arm_reset ? "held in reset" : "running", arm.instrs, arm.r[15], arm.cpsr & 0x1F, arm.fiqs, arm.swis,
             arm.undefs, (unsigned long long)samples, keyons, d_last + 1, dsp_samples, arm_cmds, sh4_irqs);
+    fprintf(out, "  CD inputs: EFSDL/EFPAN 16 %04X, 17 %04X\n", R16(0x2040), R16(0x2044));
     fprintf(out, "  key-ons with a direct level %lu, sent only to the DSP %lu; MVOL %04X; output peak %.0f%s\n",
             keyons_dry, keyons_fx_only, R16(MVOL_REG), peak, wav ? ", written to the WAV file" : "");
     if (wav) { wav_header(wav, wav_frames); fflush(wav); }

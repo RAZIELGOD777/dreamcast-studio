@@ -177,7 +177,14 @@ The AICA's 64 voices are now mixed to 44.1 kHz stereo (aica.c):
   `native/tests/aica_dsp_test.c` checks it with an echo program. Army Men does not use it: the game
   clears the program the driver loads and sends no voice to it. `M1_DSPLOG=1` (with M1_AICALOG) logs
   writes to the program and coefficients.
-- Not done: LFOs, the filter envelope, CDDA/XA from the disc.
+- CD audio: the build exports each high-density audio track as `trackNN.raw` (raw CD sectors; from
+  a CHD, FLAC hunks are decoded with the `flac` or `ffmpeg` program). The GD-ROM HLE handles PLAY
+  (tracks), PLAY2 (FADs), repeat counts, PAUSE/RELEASE/STOP (INIT and SEEK stop it too), GETSCD and
+  the playing state in GET_DRV_STAT; the AICA takes it as EXTS 0/1, into the DSP and mixed by
+  EFSDL/EFPAN 16/17. Army Men never plays CD audio (its driver keeps those levels at 0).
+  `M1_CDPLAY=<track>` plays a track from boot at full level, to check the path.
+- Not done: LFOs, the filter envelope; low-density audio tracks (track 2, the CD-player warning) are
+  not exported.
 
 Output: in the window, SDL audio, and the sound card paces the frames (it waits while more than
 about 60 ms is queued; Tab still fast-forwards); `M1_MUTE=1` turns it off. `M1_WAV=out.wav` writes

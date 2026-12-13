@@ -19,6 +19,7 @@ void hw_report(FILE *out);
 uint8_t *hw_flash(void);
 
 uint32_t hw_get(uint32_t a);
+void hle_cdda_sample(int16_t out[2]);   /* CD audio, one stereo sample at 44.1 kHz */
 void hw_set(uint32_t a, uint32_t v);
 void hw_raise(uint32_t ist, uint32_t bits);   /* ist: 0x005F6900 normal, 0x005F6904 external */
 void sh4_check_irq(SH4 *c);
