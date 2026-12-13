@@ -126,9 +126,60 @@ def import_disc(disc_path, log=print):
     return proj
 
 
+def wince_game_exe(proj, info):
+    """A Windows CE game's own program: the biggest Windows CE SH-4 .EXE on the disc (0WINCEOS.BIN is only
+    Microsoft's kernel). Copied into boot/ (from files/ when extracted, else from the disc); None if not found."""
+    if info.get("game_exe") and (proj / "boot" / info["game_exe"]).is_file():
+        return info["game_exe"]
+
+    def sh4_pe(b):
+        if b[:2] != b"MZ" or len(b) < 0x40:
+            return False
+        o = int.from_bytes(b[0x3C:0x40], "little")
+        return b[o:o + 4] == b"PE\0\0" and int.from_bytes(b[o + 4:o + 6], "little") in (0x1A6, 0x1A2, 0x1A3, 0x1A4)
+
+    cands = {}
+    fdir = proj / "files"
+    for f in (fdir.rglob("*") if fdir.is_dir() else []):
+        if f.is_file() and f.suffix.upper() == ".EXE" and sh4_pe(f.read_bytes()[:4096]):
+            cands[f.name] = f.read_bytes()
+    if not cands and Path(info.get("disc", "")).exists():
+        try:
+            d = dcdisc.Disc(info["disc"])
+            for name in d.files():
+                if name.upper().endswith(".EXE"):
+                    data = d.read_file(name)
+                    if sh4_pe(data[:4096]):
+                        cands[Path(name).name] = data
+        except Exception:
+            pass
+    if not cands:
+        return None
+    name = max(cands, key=lambda n: len(cands[n]))
+    (proj / "boot").mkdir(exist_ok=True)
+    (proj / "boot" / name).write_bytes(cands[name])
+    info["game_exe"] = name
+    (proj / "project.json").write_text(json.dumps(info, indent=1))
+    return name
+
+
+def ghidra_program(proj, info):
+    """The file Ghidra decompiles: the boot program, or for Windows CE games the game's .EXE."""
+    if is_wince(info):
+        exe = wince_game_exe(proj, info)
+        if exe:
+            return exe
+    return info["boot"]
+
+
 def headless_cmd(proj):
     info = json.loads((proj / "project.json").read_text())
     (proj / "ghidra").mkdir(exist_ok=True)
+    prog = ghidra_program(proj, info)
+    if prog != info["boot"]:
+        # a Windows CE program (PE): Ghidra's own loader places its sections and finds its imports
+        return [str(HEADLESS), str(proj / "ghidra"), "game", "-import", str(proj / "boot" / prog), "-overwrite",
+                "-scriptPath", str(SCRIPTS), "-postScript", "DcExportDecomp.java", str(proj / "decomp")]
     return [str(HEADLESS), str(proj / "ghidra"), "game", "-import", str(proj / "boot" / info["boot"]),
             "-overwrite", "-loader", "BinaryLoader", "-loader-baseAddr", hex(LOAD_ADDR), "-processor", LANGUAGE,
             "-scriptPath", str(SCRIPTS), "-postScript", "DcExportDecomp.java", str(proj / "decomp")]
@@ -170,7 +221,7 @@ def native_stale(proj):
 def reexport_cmd(proj):
     """Run only the C export again on an analysed project (adds globals and types for building)."""
     info = json.loads((proj / "project.json").read_text())
-    return [str(HEADLESS), str(proj / "ghidra"), "game", "-process", info["boot"], "-noanalysis", "-readOnly",
+    return [str(HEADLESS), str(proj / "ghidra"), "game", "-process", ghidra_program(proj, info), "-noanalysis", "-readOnly",
             "-scriptPath", str(SCRIPTS), "-postScript", "DcExportDecomp.java", str(proj / "decomp")]
 
 
@@ -569,9 +620,15 @@ def run_gui():
         cur["info"] = info
         ip = info["ip"]
         title.setText(info["title"])
-        meta.setText("%s  ·  %s  ·  released %s-%s-%s  ·  %s  ·  region %s\nBoot program %s (%d KB at 0x%08X)  ·  %d files on disc  ·  %s"
-                     % (ip["product"], ip["version"], ip["date"][:4], ip["date"][4:6], ip["date"][6:8], ip["company"],
-                        ip["area"], info["boot"], info["boot_size"] // 1024, LOAD_ADDR, info["files"], Path(info["disc"]).name))
+        if is_wince(info) and info.get("game_exe"):
+            meta.setText("%s  ·  %s  ·  released %s-%s-%s  ·  %s  ·  region %s\nWindows CE game: its program %s is "
+                         "what gets decompiled  ·  %d files on disc  ·  %s"
+                         % (ip["product"], ip["version"], ip["date"][:4], ip["date"][4:6], ip["date"][6:8],
+                            ip["company"], ip["area"], info["game_exe"], info["files"], Path(info["disc"]).name))
+        else:
+            meta.setText("%s  ·  %s  ·  released %s-%s-%s  ·  %s  ·  region %s\nBoot program %s (%d KB at 0x%08X)  ·  %d files on disc  ·  %s"
+                         % (ip["product"], ip["version"], ip["date"][:4], ip["date"][4:6], ip["date"][6:8], ip["company"],
+                            ip["area"], info["boot"], info["boot_size"] // 1024, LOAD_ADDR, info["files"], Path(info["disc"]).name))
         st = project_state(proj)
         set_steps(st)
         busy = cur["proc"] is not None

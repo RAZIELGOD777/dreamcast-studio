@@ -82,6 +82,9 @@ def compat_header():
          "typedef uint32_t uint3; typedef int32_t int3; typedef uint64_t uint5; typedef int64_t int5;",
          "typedef uint64_t uint6; typedef int64_t int6; typedef uint64_t uint7; typedef int64_t int7;",
          "typedef long double float10; typedef uint16_t wchar16; typedef uint32_t wchar32;",
+         "/* Ghidra's string data types (Windows CE programs use them for their text) */",
+         "typedef char string[1]; typedef uint16_t unicode[1]; typedef uint32_t unicode32[1];",
+         "typedef char TerminatedCString[1]; typedef uint16_t TerminatedUnicode[1]; typedef uint32_t ImageBaseOffset32;",
          "#ifdef __cplusplus", "typedef uint code(...);", "#else", "typedef uint code();", "#endif", "typedef void *pointer; typedef uint32_t pointer32;", "",
          "#ifdef __cplusplus", "#define DC_ANYARGS ...", "#define DC_C extern \"C\"", "#else",
          "#define DC_ANYARGS", "#define DC_C", "#endif", "",
@@ -188,11 +191,29 @@ def prepare(proj, log=print):
         names[f["name"]] = f
         units.append((f, text, parts))
     fnames = set(names)
+    # Ghidra sometimes types a function void although callers use its result (Windows CE import stubs,
+    # "Ordinal_2001", always): give such functions a 32-bit result so the callers compile
+    body_text = "\n".join("\n".join(u[2][3]) for u in units)
+    as_value = set(re.findall(r"=\s*\(?\s*(?:\([^()]*\)\s*)?([A-Za-z_]\w*)\s*\(", body_text))
+    as_value |= set(re.findall(r"\breturn\s+([A-Za-z_]\w*)\s*\(", body_text))
+    for k, (f, text, (sig, head, decls, body)) in enumerate(units):
+        n = f["name"]
+        if n in as_value and re.match(r"^void\s+" + re.escape(n) + r"\s*\(", sig):
+            sig = re.sub(r"^void\s+", "undefined4 ", sig, count=1)
+            head = [re.sub(r"^void(\s+" + re.escape(n) + r"\s*\()", r"undefined4\1", l, count=1) for l in head]
+            units[k] = (f, text, (sig, head, decls, body))
     gl = {}
     for g in globs:
         n = g["name"]
         if IDENT.match(n) and n not in fnames and n not in gl:
             gl[n] = g
+    # Ghidra names a global it reads at another size than it gave it with a leading "_" (DAT_x -> _DAT_x):
+    # declare those too, as 32-bit values (the usual access)
+    for f, text, parts in units:
+        for m in re.finditer(r"\b(_(?:DAT|UNK|PTR|BYTE|WORD|DWORD)_([0-9a-fA-F]{6,16}))\b", "\n".join(parts[3])):
+            n = m.group(1)
+            if n not in gl and n not in fnames:
+                gl[n] = {"name": n, "addr": m.group(2), "type": "undefined4", "size": 4}
     # functions that are called but are not in the program (calls into the BIOS or to raw addresses)
     externals = set()
     for f, text, (sig, head, decls, body) in units:
@@ -253,7 +274,23 @@ def own_types(types_h):
                     line.strip()):
             continue
         out.append(line)
-    text = "\n".join(out).strip()
+    # Ghidra's DataTypeWriter can write the same struct/union/enum body twice (seen with the PE header types
+    # of Windows CE programs): keep the first one
+    kept, seen, skip = [], set(), False
+    for line in out:
+        m = re.match(r"^(struct|union|enum)\s+(\w+)\s*\{", line)
+        if m and not skip:
+            key = (m.group(1), m.group(2))
+            if key in seen:
+                skip = True
+                continue
+            seen.add(key)
+        if skip:
+            if re.match(r"^\}.*;\s*$", line):
+                skip = False
+            continue
+        kept.append(line)
+    text = "\n".join(kept).strip()
     return text + "\n" if text else ""
 
 
@@ -428,11 +465,29 @@ def link(objs, lang, target, out, log):
     return [out / m for m in made]
 
 
+def export_stale(proj, root):
+    """True when an export is older than the decompile it was made from, or than this generator."""
+    gh = root / "include" / "game.h"
+    if not gh.is_file():
+        return False
+    src = [proj / "decomp" / "functions.json", Path(__file__)]
+    newest = max((p.stat().st_mtime for p in src if p.is_file()), default=0)
+    return gh.stat().st_mtime < newest
+
+
 def build(proj, lang, target, log=print, progress=None):
     out = proj / "build" / ("%s-%s" % (lang, target))
     if lang == "rust":
         return build_rust(proj, target, out, log, progress)
     root = proj / "export" / lang
+    if root.is_dir() and export_stale(proj, root):
+        # made from an older decompile or by an older studio: write it again (the old one is kept, in case
+        # functions were fixed by hand in it)
+        prev = proj / "export" / (lang + "-previous")
+        shutil.rmtree(prev, ignore_errors=True)
+        root.rename(prev)
+        log("The %s export is older than the decompiled code or this studio: writing it again "
+            "(the old one is in %s)" % (lang.upper(), prev))
     if not (root / "include" / "game.h").is_file():
         root = export_c(proj, log) if lang == "c" else to_cpp(proj, log)
     objs, ok, total = compile_all(root, lang, target, out, log, progress)
