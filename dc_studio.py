@@ -122,6 +122,21 @@ def headless_cmd(proj):
             "-scriptPath", str(SCRIPTS), "-postScript", "DcExportDecomp.java", str(proj / "decomp")]
 
 
+def play_cmd(proj, disc):
+    """How to play the game: the native build once one exists (native/game), else Flycast."""
+    native = proj / "native" / ("game.exe" if WINDOWS else "game")
+    if native.is_file():
+        return [str(native), disc], "native build"
+    exe = shutil.which("flycast") or shutil.which("flycast.exe")
+    if exe:
+        return [exe, disc], "Flycast"
+    if not WINDOWS and shutil.which("flatpak"):
+        r = subprocess.run(["flatpak", "info", "org.flycast.Flycast"], capture_output=True, env=dc_build.host_env())
+        if r.returncode == 0:
+            return ["flatpak", "run", "org.flycast.Flycast", disc], "Flycast"
+    return None, None
+
+
 def reexport_cmd(proj):
     """Run only the C export again on an analysed project (adds globals and types for building)."""
     info = json.loads((proj / "project.json").read_text())
@@ -218,6 +233,9 @@ QPushButton#cpp:hover { background: rgba(0,172,193,0.42); border: 1px solid #4dd
 QPushButton#rust { background: rgba(244,81,30,0.20); border: 1px solid #f4511e; }
 QPushButton#rust:hover { background: rgba(244,81,30,0.42); border: 1px solid #ff8a65; }
 QPushButton::menu-indicator { width: 0; image: none; }
+QPushButton#play { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #00c853, stop:1 #00bfa5); border: none;
+    color: white; font-size: 14px; padding: 12px 26px; }
+QPushButton#play:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #00e676, stop:1 #1de9b6); }
 QPushButton#ghidra:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #ef5350, stop:1 #8e24aa); }
 #card { background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.07); border-radius: 22px; }
 #title { font-size: 30px; font-weight: 800; color: white; }
@@ -417,7 +435,8 @@ def run_gui():
                             "Open this game's Ghidra project in the full Ghidra window")
     extract_btn = GlowButton("📦  Extract all files", None, "#26c6da", "Copy every file off the disc into the project")
     folder_btn = GlowButton("📁  Project folder", None, "#9ccc65", "Open the project folder")
-    for b in (decomp_btn, ghidra_btn, extract_btn, folder_btn):
+    play_btn = GlowButton("▶  Play", "play", "#00e676", "Play the game (in Flycast until a native build exists)")
+    for b in (play_btn, decomp_btn, ghidra_btn, extract_btn, folder_btn):
         actions.addWidget(b)
     actions.addStretch()
     # second row: build and convert
@@ -526,6 +545,8 @@ def run_gui():
         ghidra_btn.setEnabled(st["analysed"] and not busy)
         extract_btn.setEnabled(not busy)
         folder_btn.setEnabled(True)
+        play_btn.setEnabled(Path(info["disc"]).exists())
+        play_btn.setToolTip("Play %s (%s)" % (info["title"], play_cmd(proj, info["disc"])[1] or "install Flycast to play"))
         can = st["exported"] and not busy and not cur.get("busy")
         for b in (lin_btn, win_btn, cpp_btn, rust_btn):
             b.setEnabled(can)
@@ -776,6 +797,18 @@ def run_gui():
     cpp_btn.clicked.connect(lambda: convert("cpp"))
     rust_btn.clicked.connect(lambda: convert("rust"))
     extract_btn.clicked.connect(extract_all)
+    def play():
+        proj, info = cur["proj"], cur["info"]
+        cmd, how = play_cmd(proj, info["disc"])
+        if not cmd:
+            QMessageBox.information(win, "Dreamcast Studio", "Install Flycast to play games:\n"
+                                    "flatpak install flathub org.flycast.Flycast")
+            return
+        subprocess.Popen(cmd, start_new_session=True, env=dc_build.host_env(),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log("▶ Playing %s with %s" % (info["title"], how))
+    play_btn.clicked.connect(play)
+
     def open_folder():
         if not cur["proj"]:
             return
@@ -788,7 +821,7 @@ def run_gui():
     fsearch.textChanged.connect(filter_funcs)
     funcs.currentItemChanged.connect(lambda it, _p: show_function(it))
 
-    for b in (decomp_btn, ghidra_btn, extract_btn, folder_btn, lin_btn, win_btn, cpp_btn, rust_btn):
+    for b in (play_btn, decomp_btn, ghidra_btn, extract_btn, folder_btn, lin_btn, win_btn, cpp_btn, rust_btn):
         b.setEnabled(False)
     refresh_games()
 

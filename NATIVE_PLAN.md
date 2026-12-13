@@ -1,0 +1,127 @@
+# Native Dreamcast games: plan
+
+Goal: games such as Army Men: Sarge's Heroes running as native Linux programs (like the N64
+studio's ports), started from the studio's ▶ Play button. Until then, Play uses Flycast.
+
+A native build needs two parts:
+1. **A recompiler**: SH-4 machine code → C, for every function of `1ST_READ.BIN` (and of code the
+   game loads later), compiled with gcc.
+2. **A runtime**: everything the code talks to besides the CPU: memory map, interrupts and timers,
+   the BIOS calls, GD-ROM, controllers, PowerVR2 graphics and AICA sound.
+
+The Play button already runs `Projects/<game>/native/game <disc>` when that file exists.
+
+## Milestones
+
+**M1: recompiler + boot (headless).**
+- Decode all SH-4 instructions, including:
+  - delay slots;
+  - FPU modes (PR/SZ/FR bank switching, `fmov` pairs, `ftrv`, `fipr`, `fsca`, `fsrra`);
+  - `mac.w`/`mac.l` and the divide-step pair `div0s`/`div1`.
+- Emit one C function per SH-4 function, over a CPU context: r0–r15, banked r0–r7, SR, GBR, VBR,
+  MACH/MACL, PR, FPSCR, FPUL, fr/xf banks.
+- Direct branches become C gotos and calls. Indirect jumps go through an address → function table;
+  addresses that aren't in the table fall back to an SH-4 interpreter (the same decoder), so nothing
+  is ever missing.
+- Memory:
+  - 16 MB RAM at 0x0C000000 with its mirrors and the P0–P3 regions;
+  - store queues and on-chip RAM;
+  - hardware registers logged.
+- BIOS calls replaced in C: system info, font, flash ROM, GD-ROM commands (served by `dcdisc.py`,
+  so .chd/.gdi/.cue all work).
+- **Done when** Army Men boots headless to its main loop and the log shows which hardware it is
+  waiting for.
+
+**M2: hardware basics.**
+- Timers (TMU), the Holly interrupt controller with VBlank, and DMA channel 2 (to the Tile
+  Accelerator).
+- Maple bus controllers (SDL2 gamepad/keyboard) and the VMU save file.
+- **Done when** the game runs its frame loop at 60 Hz, reads the pad and saves.
+
+**M3: PowerVR2 graphics.**
+- Parse the Tile Accelerator display lists (polygons, sprites, modifier volumes).
+- Render with OpenGL/Vulkan, including:
+  - texture formats (twiddled, VQ, palettes, YUV);
+  - translucent sorting;
+  - the framebuffer path for videos.
+- **Done when** Army Men is visible and playable.
+
+**M4: AICA sound.**
+- ARM7 interpreter, 64-channel sound: PCM/ADPCM, envelopes, DSP effects.
+- XA/CDDA streaming from the disc.
+- **Done when** music and sound effects play.
+
+**M5: the studio and extras.**
+- A "Build native" button that runs M1–M4 for any imported game.
+- Native settings: widescreen, internal resolution, 60 fps where safe.
+- Per-game fixes in `Projects/<game>/native/patches`.
+
+## M1 status (2026-12-13): done for Army Men
+
+Build and run: `python3 native/build_native.py Projects/<game> --run 60`. Everything it writes
+stays in `Projects/<game>/native/m1/` (disc image, translated C, `game_m1`, `m1_report.txt`).
+
+| Piece | File |
+| --- | --- |
+| Instruction table (all 209 SH-4 instructions, one C template each) | `native/sh4ops.py` |
+| Translator: bodies by control flow from Ghidra's entries, jump tables, direct calls, interpreter fallback generated from the same table | `native/sh4c.py` |
+| CPU state, memory fast path, FPU helpers | `native/runtime/sh4rt.h`, `rt.h` |
+| Loader (IP.BIN bootstrap at 8C00E000, then 1ST_READ), dispatcher, interrupts (entry at VBR+0x600, `rte` back), report | `native/runtime/main.c` |
+| Memory map, register file with access log, beam, CPU timers, store queues, VBlank in/out at 60 Hz | `native/runtime/hw.c` |
+| BIOS calls: SYSINFO, FONTROM, FLASHROM, GD-ROM (r6 = 0; reads served from `disc.img`) | `native/runtime/hle.c` |
+| Lister for checking code by hand | `native/sh4dis.py` |
+
+Army Men result: 2,451 functions (145k instructions) translated, built in about 5 s. The boot runs
+IP.BIN's bootstrap, the game's start-up, hardware init (1,300 registers), GD-ROM init and file reads
+(956 sectors), flash settings, and takes VBlank interrupts every frame (the GD-ROM driver runs from
+them). It then waits in 8C0B19BE, the maple (controller) driver, for the end of the maple DMA it
+started (SB_MDST, command list at 0C100D20, end interrupt on level 4). That is the first M2 item.
+
+Code the interpreter had to run is written to `m1_misses.txt` and added to
+`Projects/<game>/native/extra_entries.txt` by the next build.
+
+Design notes from reading Voldorium (a SoulCalibur port, personal-use licence): ideas only, no code.
+
+## M2 status (2026-12-13): in progress
+
+Army Men now gets through the boot program and runs the real game: the intro movie starts and the
+game renders every frame, with interrupts and its two threads running for as long as it is left on
+(tested to 20,000 frames).
+
+| Piece | File |
+| --- | --- |
+| Maple bus: port A is a standard controller (device info, get condition), B–D answer "no device"; end interrupt about 0.5 ms later. `M1_PRESS="start@300:10,a@400"` scripts buttons; `maple_set_pad()` is ready for an SDL front end | `native/runtime/maple.c` |
+| Game threads: the SDK's context save/restore runs on host coroutines. The translator finds the pair by its code, so no per-game list is needed | `native/runtime/threads.c`, `sh4c.py` |
+| Several programs: the boot program loads `KLINK/KLINKENGLISH.BIN` and `GINXFER.BIN` copies it over itself at 8C010000. Each program is translated (`Projects/<game>/native/progs/<NAME>/` with its Ghidra export), recognised in RAM by its first 1 KB when code reaches 8C010000, and the runtime switches tables and restarts there. A loader's patches come back as `snap_<NAME>` for the next build | `main.c`, `build_native.py` |
+| PowerVR signalling (no drawing yet): Tile Accelerator parameter parser, end-of-list and render-done interrupts, ch2 DMA to the TA | `native/runtime/pvr.c` |
+| AICA: ARM7 interpreter (written from the ARM reference), AICA registers, interrupts both ways, timers on the 44.1 kHz clock, voice play positions (no sound output yet). The game's own sound driver runs on it | `native/runtime/aica.c` |
+| Interrupts that follow a kernel's deferred reschedule (`rte` to its own code before really returning) | `main.c` |
+
+Debug aids, all from the environment when running `game_m1`:
+- `M1_TREE=<addr>[,<lines>]` (and `M1_TREE_AFTER=<frame>`): call tree under a function, with arguments
+  and results, to `tree.txt`. Build with `--trace` so every call goes through the dispatcher.
+- `M1_WATCH=<addr>,...`: every call to these functions, to `watch.txt`.
+- `M1_DUMP=<addr>:<words>,...`: memory in the report.
+- `M1_AICALOG=1`, `M1_ARMBP=<arm addr>`: AICA register writes, key-ons and ARM registers, to `aica.txt`.
+- `M1_GDLOG=1`: every disc read in the report notes.
+- `M1_STALL=<frames>`: stop after this many frames with no new code (default 600, 0 = never).
+
+Where it stops now: the intro movie (`MIDWAYLOGO.SFD`, CRI Sofdec). The video decoder runs, but the
+player never writes any audio into its two sound buffers or starts them, and it stops reading the
+file after 452 of 2,028 sectors. Next: find why Sofdec's audio path (ADX in the SFD) produces nothing.
+That could be something the demuxer reads from hardware, or timing. If that takes long, a per-game
+patch can skip the movie.
+
+Also left for M2: the VMU save file and an SDL front end for the pad (it needs M3's window).
+
+## Choice to make before M3
+
+M3 and M4 can be written from scratch, which keeps the MIT license. Or they can reuse Flycast's
+PowerVR2 renderer and AICA code. That's much faster and well-tested, but Flycast is GPL-2, so the
+runtime would have to be a separate GPL-2 project, not part of this MIT repository.
+
+## Notes
+
+- Army Men: boot program `1ST_READ.BIN` is 1.6 MB with 2,417 functions (Ghidra), on track 5 of the
+  CHD.
+- No game code goes into git: the recompiled C stays under `Projects/`, which is ignored.
