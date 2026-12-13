@@ -197,6 +197,23 @@ game. The build now writes `Projects/<game>/native/game`, a launcher the studio'
 (window, sound, no time limit). The studio no longer launches Flycast at all; a game without a
 native build cannot be played from it yet.
 
+## One click to play (2026-12-13)
+
+Play does every missing step: decompile with Ghidra (first time only), native build with program
+discovery, a rebuild when the runtime is newer, then the game. A new game is Import, then Play
+("Make it playable & Play"); double-clicking a game in the list plays it too. Virtua Tennis 2 went
+from import to its window in 5 min 19 s with one press, tested in a scratch studio home.
+
+The studio AppImage (~/AppImages) now carries native/ (exactly the files in git). Inside it, the
+builder runs on the bundled Python, and hands gcc, pkg-config, Ghidra, flac and the game the
+system's own environment (dc_build.host_env). The AppImage built on 2026-12-10 had none of the native
+work: the app menu's studio still offered Flycast until this rebuild.
+
+Import now names broken .gdi files: missing track files, or track files shared with another .gdi in
+the same folder (all the .gdi games directly in /mnt/6TB/Sega Dreamcast read Quake III's tracks).
+
+Open: Virtua Tennis 2 shows the SEGA SPORTS logo, then a grey screen (PC parked at 8C001020).
+
 ## Quake III Arena (2026-12-13): third game, three programs
 
 The boot program is a 98 KB loader: it loads `QUAKE3/INTRO.BIN`, which loads the game,

@@ -25,6 +25,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import dcdisc  # noqa: E402
+import dc_build  # noqa: E402
+
+# Inside the studio's AppImage this script runs on the bundled Python; the compiler, Ghidra, flac and the
+# game itself get the system's own environment (without the AppImage's Python and library paths).
+HOST = dc_build.host_env()
 
 HD = 45000
 
@@ -100,7 +105,7 @@ def decompile_program(proj, meta, snap, log=print):
            "-scriptPath", str(dc_studio.SCRIPTS), "-postScript", "DcExportDecomp.java", str(d / "decomp")]
     t0 = time.time()
     with open(d / "ghidra.log", "w") as f:
-        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=HOST)
     if r.returncode or not (d / "decomp" / "functions.json").exists():
         log("  Ghidra failed on %s (log: %s)" % (name, d / "ghidra.log"))
         return None
@@ -111,8 +116,8 @@ def decompile_program(proj, meta, snap, log=print):
 def sdl2_flags():
     """compile and link flags for SDL2 (the game window), or empty lists without it"""
     try:
-        c = subprocess.run(["pkg-config", "--cflags", "sdl2"], capture_output=True, text=True)
-        l = subprocess.run(["pkg-config", "--libs", "sdl2"], capture_output=True, text=True)
+        c = subprocess.run(["pkg-config", "--cflags", "sdl2"], capture_output=True, text=True, env=HOST)
+        l = subprocess.run(["pkg-config", "--libs", "sdl2"], capture_output=True, text=True, env=HOST)
     except FileNotFoundError:
         return [], []
     if c.returncode or l.returncode:
@@ -133,7 +138,7 @@ def compile_all(srcs, objdir, cc, incs, extra=()):
                 all(obj.stat().st_mtime > h.stat().st_mtime for i in incs for h in Path(i).glob("*.h")):
             return obj, None
         f = ["-O2" if x == "-O1" and src.stem in FAST and src.parent.name == "runtime" else x for x in flags]
-        r = subprocess.run([cc] + f + ["-c", str(src), "-o", str(obj)], capture_output=True, text=True)
+        r = subprocess.run([cc] + f + ["-c", str(src), "-o", str(obj)], capture_output=True, text=True, env=HOST)
         return obj, (r.stderr if r.returncode else None)
 
     objs = []
@@ -241,7 +246,8 @@ def main():
         print("  (no SDL2 found: building without the game window)")
     objs = compile_all(srcs, out / "obj", args.cc, [rt], sdl_c)
     exe = out / "game_m1"
-    r = subprocess.run([args.cc, "-o", str(exe)] + [str(o) for o in objs] + ["-lm"] + sdl_l, capture_output=True, text=True)
+    r = subprocess.run([args.cc, "-o", str(exe)] + [str(o) for o in objs] + ["-lm"] + sdl_l, capture_output=True,
+                       text=True, env=HOST)
     if r.returncode:
         sys.exit("link failed:\n" + r.stderr[-4000:])
     print("  compiled and linked in %.1f s -> %s" % (time.time() - t0, exe))
@@ -261,7 +267,7 @@ def main():
         print("  checking for programs the game loads (running it headless for up to %d s) …" % args.discover)
         # Start every 5 s, as a player skipping intros would: many games load their main program after the intro
         presses = ",".join("start@%d:6" % f for f in range(600, args.discover * 120, 300))
-        env = dict(os.environ, M1_STALL="0", M1_PRESS=presses, M1_VMU="off")
+        env = dict(HOST, M1_STALL="0", M1_PRESS=presses, M1_VMU="off")
         env.pop("M1_WINDOW", None)
         subprocess.run([str(exe), str(out), str(args.discover)], env=env, cwd=out,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -279,7 +285,7 @@ def main():
 
     if args.run:
         print("  running the boot for up to %d s ..." % args.run)
-        subprocess.run([str(exe), str(out), str(args.run)])
+        subprocess.run([str(exe), str(out), str(args.run)], env=HOST)
         rep = out / "m1_report.txt"
         if rep.exists():
             print("  report: %s" % rep)

@@ -83,6 +83,12 @@ def nice_title(t):
 
 # ---------------------------------------------------------------- project steps
 def import_disc(disc_path, log=print):
+    if Path(disc_path).suffix.lower() == ".gdi":       # a .gdi is only a list: its track files must be there
+        missing = [l.split()[4] for l in Path(disc_path).read_text(errors="replace").splitlines()[1:]
+                   if len(l.split()) >= 5 and not (Path(disc_path).parent / l.split()[4]).is_file()]
+        if missing:
+            raise dcdisc.DiscError("%s is missing %d of its track files (%s …): copy them next to it"
+                                   % (Path(disc_path).name, len(missing), ", ".join(missing[:3])))
     d = dcdisc.Disc(disc_path)
     ip = d.ip()
     title = nice_title(ip["title"]) or Path(disc_path).stem
@@ -94,6 +100,12 @@ def import_disc(disc_path, log=print):
         prev = json.loads(old.read_text())
         if prev.get("disc") != str(Path(disc_path).resolve()) and \
                 name_match(prev.get("disc", ""), title) >= name_match(str(disc_path), title):
+            same_dir = Path(prev.get("disc", "")).parent == Path(disc_path).resolve().parent
+            if same_dir and Path(disc_path).suffix.lower() == ".gdi":
+                raise dcdisc.DiscError(
+                    "%s does not hold its own game: its track files (track01.bin, track03.bin …) are shared "
+                    "with %s in the same folder, so it reads %s. Put each .gdi game in its own folder with its "
+                    "own track files." % (Path(disc_path).name, Path(prev["disc"]).name, title))
             raise dcdisc.DiscError("this image contains %s, which is already imported from %s"
                                    % (title, Path(prev["disc"]).name))
     (proj / "boot").mkdir(parents=True, exist_ok=True)
@@ -557,9 +569,14 @@ def run_gui():
         extract_btn.setEnabled(not busy)
         folder_btn.setEnabled(True)
         native = play_cmd(proj, info["disc"])[0]
-        play_btn.setEnabled(bool(native) and Path(info["disc"]).exists() and not cur.get("native_proc"))
-        play_btn.setToolTip("Play %s (native build)" % info["title"] if native else
-                            "No native build yet: press Build native PC game")
+        play_btn.setEnabled(Path(info["disc"]).exists() and not busy and not cur.get("native_proc"))
+        if native:
+            play_btn.setText("▶  Play")
+            play_btn.setToolTip("Play %s (native build)" % info["title"])
+        else:
+            play_btn.setText("▶  Make it playable & Play")
+            play_btn.setToolTip("Does every step for you: decompiles %s with Ghidra (a few minutes the first "
+                                "time), builds the native PC game, then plays it" % info["title"])
         native_btn.setEnabled(st["exported"] and not busy and not cur.get("native_proc") and Path(info["disc"]).exists())
         stale = bool(native) and native_stale(proj)
         native_btn.setText("🎮  Update native PC game" if stale else "🎮  Rebuild native PC game" if native
@@ -731,7 +748,8 @@ def run_gui():
             QMessageBox.information(win, "Dreamcast Studio", "No .gdi, .cue or .chd discs in %s" % DC_LIBRARY); return
         run_import(found)
 
-    def decompile():
+    def decompile(then=None):
+        """then: called when the C export is ready (Play uses it to carry on to the native build)."""
         proj = cur["proj"]
         if not proj:
             return
@@ -758,6 +776,7 @@ def run_gui():
         cur["proc"] = proc
         set_steps(project_state(proj), running="analysed")
         decomp_btn.setEnabled(False); ghidra_btn.setEnabled(False); extract_btn.setEnabled(False)
+        play_btn.setEnabled(False)
         prog.setVisible(True); prog.setMaximum(0)
 
         def out():
@@ -784,6 +803,9 @@ def run_gui():
             if code_ == 0 and (proj / "decomp" / "functions.json").is_file():
                 log("Done: %s" % (proj / "decomp" / "progress.txt").read_text())
                 refresh_games(proj)
+                if then and cur["proj"] == proj:
+                    then()
+                    return
                 tabs.setCurrentIndex(0)
             else:
                 log("Ghidra stopped with exit code %d. The full log is in %s" % (code_, proj / "logs" / "ghidra.log"))
@@ -804,11 +826,12 @@ def run_gui():
         proc.setProcessChannelMode(QProcess.MergedChannels)
         from PySide6.QtCore import QProcessEnvironment
         penv = QProcessEnvironment()
-        for k, v in dc_build.host_env().items():
+        for k, v in os.environ.items():   # the studio's own Python runs the builder (it hands tools the host's)
             penv.insert(k, v)
         proc.setProcessEnvironment(penv)
         cmd = [sys.executable, "-u", str(HERE / "native" / "build_native.py"), str(proj)]
-        if not then:                    # the button: also find the programs the game loads (Play's updates skip this)
+        # the button, and a first build: also find the programs the game loads (Play's quick updates skip this)
+        if not then or not project_state(proj)["native"]:
             cmd += ["--discover", "60"]
         logv.clear(); log("$ " + " ".join(cmd)); tabs.setCurrentWidget(logv)
         cur["native_proc"] = proc
@@ -862,7 +885,7 @@ def run_gui():
 
     import_btn.clicked.connect(choose_disc)
     scan_btn.clicked.connect(import_folder)
-    decomp_btn.clicked.connect(decompile)
+    decomp_btn.clicked.connect(lambda: decompile())
     ghidra_btn.clicked.connect(open_ghidra)
     cpp_btn.clicked.connect(lambda: convert("cpp"))
     rust_btn.clicked.connect(lambda: convert("rust"))
@@ -870,6 +893,17 @@ def run_gui():
     native_btn.clicked.connect(lambda: build_native())
     def play():
         proj, info = cur["proj"], cur["info"]
+        if not proj or cur["proc"] or cur.get("native_proc"):
+            return
+        st = project_state(proj)
+        if not st["exported"]:
+            log("Step 1 of 2: decompiling %s with Ghidra (a few minutes, only the first time) …" % info["title"])
+            decompile(then=play)
+            return
+        if not st["native"]:
+            log("Step 2 of 2: building %s as a native PC game …" % info["title"])
+            build_native(then=play)
+            return
         if native_stale(proj) and not cur.get("native_proc"):
             log("The runtime has fixes this build lacks: rebuilding %s first …" % info["title"])
             build_native(then=play)
@@ -893,6 +927,8 @@ def run_gui():
             subprocess.Popen(["xdg-open", str(cur["proj"])], start_new_session=True, env=dc_build.host_env())
     folder_btn.clicked.connect(open_folder)
     games.currentItemChanged.connect(lambda it, _p: it and show_project(Path(it.data(Qt.UserRole))))
+    games.itemDoubleClicked.connect(lambda it: (show_project(Path(it.data(Qt.UserRole))),
+                                                play_btn.isEnabled() and play()))
     fsearch.textChanged.connect(filter_funcs)
     funcs.currentItemChanged.connect(lambda it, _p: show_function(it))
 

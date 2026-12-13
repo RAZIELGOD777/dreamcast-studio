@@ -297,7 +297,8 @@ def _run_flac(stream):
         cmd = ["ffmpeg", "-v", "quiet", "-f", "flac", "-i", "pipe:0", "-f", "s16le", "pipe:1"]
     else:
         return None
-    r = subprocess.run(cmd, input=stream, capture_output=True)
+    import dc_build                                   # the system's environment, outside the studio's AppImage
+    r = subprocess.run(cmd, input=stream, capture_output=True, env=dc_build.host_env())
     return r.stdout or None
 
 

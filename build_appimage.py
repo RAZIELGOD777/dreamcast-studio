@@ -89,6 +89,13 @@ def main():
         for f in APP_FILES:
             shutil.copy2(HERE / f, share / f)
         copytree(HERE / "ghidra_scripts", share / "ghidra_scripts")
+        # the native PC builder: translator + runtime (exactly the files in git, so no build output or game code)
+        tracked = subprocess.run(["git", "ls-files", "native"], cwd=HERE, capture_output=True, text=True).stdout.split()
+        if not tracked:
+            sys.exit("native/: no tracked files (build the AppImage from the git checkout)")
+        for f in tracked:
+            (share / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(HERE / f, share / f)
         # Qt plugins
         plugins = usr / "plugins"
         for d in PLUGIN_DIRS:
