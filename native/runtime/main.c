@@ -236,7 +236,34 @@ void sh4_call(SH4 *c, uint32_t target) {
     }
 }
 
+/* M1_PEEK=<addr>,...: log each change of these 32-bit words, with the frame, to peek.txt */
+static uint32_t peek_addr[16], peek_last[16];
+static int npeek = -1;
+static FILE *peek_out;
+static void peek_frame(SH4 *c) {
+    if (npeek < 0) {
+        npeek = 0;
+        const char *s = getenv("M1_PEEK");
+        while (s && *s && npeek < 16) {
+            char *e; peek_addr[npeek] = (uint32_t)strtoul(s, &e, 16);
+            if (e == s) break;
+            peek_last[npeek] = ~rd32(c, peek_addr[npeek]); npeek++;
+            s = *e == ',' ? e + 1 : e;
+        }
+        if (npeek) peek_out = fopen("peek.txt", "w");
+    }
+    for (int i = 0; i < npeek; i++) {
+        uint32_t v = rd32(c, peek_addr[i]);
+        if (v != peek_last[i] && peek_out) {
+            fprintf(peek_out, "frame %llu: %08X = %08X\n", (unsigned long long)hw_vblanks(), peek_addr[i], v);
+            fflush(peek_out);
+        }
+        peek_last[i] = v;
+    }
+}
+
 void m1_frame(SH4 *c) {
+    peek_frame(c);
     uint32_t f = fn_of(g_loop_pc);
     for (unsigned i = 0; i < HOT; i++) {
         if (hot[i].fn == f) { hot[i].n++; break; }

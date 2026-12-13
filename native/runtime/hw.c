@@ -92,7 +92,7 @@ static uint32_t poll_addr, poll_val;
 static unsigned long poll_count;
 static uint64_t vblanks;
 static unsigned line;            /* PowerVR beam: 0..524 */
-static uint64_t tmu_last;
+static uint64_t tmu_last[3];                 /* virtual cycle each timer channel was last brought up to date */
 
 static void tr(SH4 *c, char rw, uint32_t a, uint32_t v, int size) {
     if (!trace || ntrace >= TRACE_MAX) return;
@@ -110,6 +110,10 @@ void hw_init(void) {
     char p[1200];
     snprintf(p, sizeof p, "%s/hw_trace.txt", g_dir);
     trace = fopen(p, "w");
+    for (int ch = 0; ch < 3; ch++) {                  /* reset values of the CPU timers */
+        reg(0xFFD80008 + 12u * ch)->val = 0xFFFFFFFFu;
+        reg(0xFFD8000C + 12u * ch)->val = 0xFFFFFFFFu;
+    }
 }
 
 uint8_t *hw_flash(void) { return flash; }
@@ -182,23 +186,34 @@ static uint32_t spg_status(void) {
     return v;
 }
 
-/* CPU timers count down with the virtual clock (peripheral clock = CPU / 4, prescaler from TCR) */
+/* CPU timers count down with the virtual clock (peripheral clock = CPU / 4, prescaler from TCR). After a
+ * reset TCOR and TCNT hold 0xFFFFFFFF, so a timer the game starts without loading counts down from there. */
+static const unsigned tmu_div[8] = {4, 16, 64, 256, 1024, 1024, 1024, 1024};
 static uint32_t tmu_read(SH4 *c, uint32_t a) {
-    Reg *tstr = reg(0xFFD80004);
     int ch = (int)((a - 0xFFD8000C) / 12);
     Reg *cnt = reg(a);
-    if (tstr->val & (1u << ch)) {
-        uint32_t tcr = reg(0xFFD80010 + 12 * ch)->val & 7;
-        static const unsigned div[8] = {4, 16, 64, 256, 1024, 1024, 1024, 1024};
-        uint64_t ticks = (c->cycles - tmu_last) / (4 * div[tcr]) + 1;
+    if (reg(0xFFD80004)->val & (1u << ch)) {
+        uint64_t period = 4ull * tmu_div[reg(0xFFD80010 + 12 * ch)->val & 7];
+        uint64_t ticks = (c->cycles - tmu_last[ch]) / period;
+        tmu_last[ch] += ticks * period;           /* keep the remainder for the next read */
         uint32_t cor = reg(0xFFD80008 + 12 * ch)->val;
         if (ticks > cnt->val) {
-            cnt->val = cor ? cor - (uint32_t)((ticks - cnt->val) % (cor + 1ull)) : 0;
+            uint64_t past = ticks - cnt->val - 1;   /* ticks after the first underflow */
+            cnt->val = cor - (uint32_t)(past % (cor + 1ull));
             reg(0xFFD80010 + 12 * ch)->val |= 0x100;     /* underflow flag */
         } else cnt->val -= (uint32_t)ticks;
-        tmu_last = c->cycles;
     }
     return cnt->val;
+}
+
+/* writes that restart a timer's clock: TSTR starting a channel, or a new count */
+static void tmu_write(SH4 *c, uint32_t a, uint32_t old, uint32_t v) {
+    if (a == 0xFFD80004) {
+        for (int ch = 0; ch < 3; ch++)
+            if ((v & ~old) & (1u << ch)) tmu_last[ch] = c->cycles;
+    } else if (a >= 0xFFD8000C && a <= 0xFFD80024 && (a - 0xFFD8000C) % 12 == 0) {
+        tmu_last[(a - 0xFFD8000C) / 12] = c->cycles;
+    }
 }
 
 static uint32_t vram64(uint32_t o) {
@@ -302,6 +317,7 @@ void hw_wr(SH4 *c, uint32_t a, uint32_t v, int size) {
     if (a >= 0xE0000000u) {
         if (a < 0xE4000000u) { sq[(a >> 5) & 1][(a >> 2) & 7] = v; return; }
         Reg *r = reg(a);
+        if (a >= 0xFFD80004u && a <= 0xFFD80024u) tmu_write(c, a, r->val, v);
         r->val = v; r->writes++;
         if (!r->first_fn) r->first_fn = fn_of(c->pc);
         tr(c, 'W', a, v, size);

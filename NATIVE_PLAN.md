@@ -97,6 +97,7 @@ game renders every frame, with interrupts and its two threads running for as lon
 | AICA: ARM7 interpreter (written from the ARM reference), AICA registers, interrupts both ways, timers on the 44.1 kHz clock, voice play positions (no sound output yet). The game's own sound driver runs on it | `native/runtime/aica.c` |
 | Interrupts that follow a kernel's deferred reschedule (`rte` to its own code before really returning) | `main.c` |
 | G2 DMA (system RAM to AICA sound RAM, channels 0–3, end interrupts 15–18): how Sofdec's raw-audio server feeds its stream buffers | `native/runtime/hw.c` |
+| VMU in port A slot 1: memory card (block read/write, media info), LCD and clock answers. The card is `vmu_a1.bin` in the run directory (`M1_VMU=<file>` or `off`); a missing file becomes a blank formatted card and writes go straight to the file. Army Men creates `AM_SARGE.SAV` (3 blocks) on first boot and loads it on the next | `native/runtime/maple.c` |
 | YUV converter (macroblocks at 0x10800000, by CPU or ch2 DMA, written as a YUV422 texture at `TA_YUV_TEX_BASE`, "YUV done" interrupt) and PVR DMA (end interrupt 11) | `native/runtime/pvr.c`, `hw.c` |
 
 Debug aids, all from the environment when running `game_m1`:
@@ -107,6 +108,9 @@ Debug aids, all from the environment when running `game_m1`:
 - `M1_AICALOG=1`, `M1_ARMBP=<arm addr>`: AICA register writes, key-ons and ARM registers, to `aica.txt`.
 - `M1_GDLOG=1`: every disc read in the report notes.
 - `M1_STALL=<frames>`: stop after this many frames with no new code (default 600, 0 = never).
+- `M1_PEEK=<addr>,...`: every change of these words, with its frame, to `peek.txt` (Army Men's
+  front-end screen number is at 8C0CE8C0).
+- `M1_VMU=<file>|off`: the VMU's card file (default `vmu_a1.bin`).
 - `M1_G2DUMP=<file>`: every G2 DMA transfer to sound RAM (address, length, data), to check audio.
 
 Intro movies now play through with their sound: both logo movies (`MIDWAYLOGO.SFD`, `SAFFIRELOGO.SFD`)
@@ -118,10 +122,15 @@ menu art, HUD, models and `MINTRO.STR` (tested to 70,000 frames). Two runtime fi
   interrupts, queued a DMA, unmasked and then polled could miss the end interrupt for good.
 - `M1_G2DUMP=<file>` writes every RAM-to-AICA transfer (address, length, bytes) so the audio can be checked.
 
+The CPU timers now start at 0xFFFFFFFF as after a reset and keep a separate clock per channel. Before,
+the game's clock (timer 2, which it starts without loading) read 0 forever and the legal screen after
+the movies never ended. Now the game goes legal screen → title → memory card check → menu.
+Script for that: `M1_PRESS="start@300:8,start@2100:6,a@2160:6"`.
+
 The default stall check (600 frames with no new code) can stop the run during the long menu/attract
 loop; run with `M1_STALL=0` to go further.
 
-Also left for M2: the VMU save file and an SDL front end for the pad (it needs M3's window).
+Also left for M2: an SDL front end for the pad (it needs M3's window).
 
 ## Choice to make before M3
 

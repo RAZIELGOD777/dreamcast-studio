@@ -12,7 +12,14 @@
  *
  * Port A holds a standard controller. Its buttons come from maple_set_pad() (the SDL front end in
  * M2's next step) or from the M1_PRESS script, e.g. M1_PRESS="start@300:10,a@400"
- * (button @ frame : frames held). */
+ * (button @ frame : frames held).
+ *
+ * Port A's first expansion slot holds a VMU (Visual Memory): memory card, LCD and clock. Its 128 KB
+ * live in vmu_a1.bin in the run directory (M1_VMU=<file> picks another, M1_VMU=off unplugs it). A
+ * missing file becomes a blank formatted card; block writes go to the file straight away.
+ * Card layout (the VMU file system): 256 blocks of 512 bytes; root block 255, FAT block 254
+ * (one 16-bit entry per block: 0xFFFC free, 0xFFFA last of a chain), directory 253 down to 241,
+ * blocks 0-199 for saves. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +36,10 @@ enum {
     RESP_NONE = 0xFF, RESP_BAD_FUNC = 0xFE, RESP_UNKNOWN_CMD = 0xFD, RESP_RESEND = 0xFC,
 };
 #define FUNC_CONTROLLER 0x01000000u
+#define FUNC_STORAGE    0x02000000u
+#define FUNC_LCD        0x04000000u
+#define FUNC_CLOCK      0x08000000u
+enum { CMD_GET_LAST_ERROR = 13 };
 
 static Pad pads[4];
 static int plugged[4] = {1, 0, 0, 0};
@@ -92,12 +103,139 @@ static void frame_out(SH4 *c, uint32_t buf, uint32_t cmd, uint32_t to, uint32_t 
     wr32(c, buf, (cmd & 0xFF) | ((to & 0xFF) << 8) | ((from & 0xFF) << 16) | (words << 24));
 }
 
+/* ---- the VMU in port A, slot 1 ---------------------------------------------------------------- */
+static uint8_t vmu[256 * 512];
+static FILE *vmu_file;
+static int vmu_state = -1;                    /* -1 not opened yet, 0 unplugged, 1 plugged */
+static const char *vmu_path;
+static unsigned long vmu_reads, vmu_writes;
+
+static void vmu_format(void) {
+    memset(vmu, 0, sizeof vmu);
+    uint8_t *root = vmu + 255 * 512;
+    memset(root, 0x55, 16);                   /* "formatted" */
+    root[0x10] = 1;                           /* use a custom colour: */
+    root[0x11] = 0xFF; root[0x12] = 0xFF; root[0x13] = 0xFF; root[0x14] = 0xFF;   /* white */
+    static const uint8_t date[8] = {0x19, 0x99, 0x09, 0x09, 0x00, 0x00, 0x00, 0x04};  /* BCD 1999-09-09 */
+    memcpy(root + 0x30, date, 8);
+    /* total blocks - 1, partition, root, FAT, FAT blocks, directory, directory blocks, icon, user blocks */
+    static const uint16_t info[12] = {255, 0, 255, 254, 1, 253, 13, 0, 200, 31, 0, 0};
+    memcpy(root + 0x40, info, sizeof info);
+    uint16_t fat[256];
+    for (int b = 0; b < 256; b++) fat[b] = 0xFFFC;
+    fat[255] = fat[254] = 0xFFFA;
+    for (int b = 253; b > 241; b--) fat[b] = (uint16_t)(b - 1);
+    fat[241] = 0xFFFA;
+    memcpy(vmu + 254 * 512, fat, sizeof fat);
+}
+
+static int vmu_plugged(void) {
+    if (vmu_state >= 0) return vmu_state;
+    vmu_path = getenv("M1_VMU");
+    if (!vmu_path || !*vmu_path) vmu_path = "vmu_a1.bin";
+    if (!strcmp(vmu_path, "off")) return vmu_state = 0;
+    vmu_file = fopen(vmu_path, "r+b");
+    if (vmu_file && fread(vmu, 1, sizeof vmu, vmu_file) == sizeof vmu) return vmu_state = 1;
+    if (vmu_file) fclose(vmu_file);
+    vmu_format();
+    vmu_file = fopen(vmu_path, "w+b");
+    if (vmu_file) { fwrite(vmu, 1, sizeof vmu, vmu_file); fflush(vmu_file); }
+    hle_note("VMU %s: new blank card%s", vmu_path, vmu_file ? "" : " (can't write the file: saves are lost)");
+    return vmu_state = 1;
+}
+
+/* a location word on the bus: partition, phase, block (16 bits), stored big-endian */
+static uint32_t bswap(uint32_t v) { return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24); }
+
+static void vmu_transfer(SH4 *c, uint32_t recv, uint32_t cmd, uint32_t sender, uint32_t me, uint32_t data, uint32_t words) {
+    uint32_t func = words ? rd32(c, data) : 0;
+    switch (cmd) {
+    case CMD_DEVICE_INFO_REQ:
+    case CMD_ALL_INFO_REQ: {
+        uint32_t b = recv + 4;
+        wr32(c, b + 0, FUNC_STORAGE | FUNC_LCD | FUNC_CLOCK);
+        wr32(c, b + 4, 0x403F7E7Eu);          /* clock */
+        wr32(c, b + 8, 0x00100500u);          /* LCD: 48 x 32 */
+        wr32(c, b + 12, 0x00410F00u);         /* storage: 512-byte blocks, 4 write phases, 1 read */
+        wr8(c, b + 16, 0xFF);
+        wr8(c, b + 17, 0);
+        put_str(c, b + 18, "Visual Memory", 30);
+        put_str(c, b + 48, "Produced By or Under License From SEGA ENTERPRISES,LTD.", 60);
+        wr16(c, b + 108, 0x007C);
+        wr16(c, b + 110, 0x0082);
+        if (cmd == CMD_ALL_INFO_REQ) {
+            put_str(c, b + 112, "Version 1.005,1999/04/15,315-6208-03,SEGA Visual Memory System BIOS", 80);
+            frame_out(c, recv, RESP_ALL_INFO, sender, me, 48);
+        } else frame_out(c, recv, RESP_DEVICE_INFO, sender, me, 28);
+        return;
+    }
+    case CMD_RESET: case CMD_KILL: case CMD_SET_CONDITION:
+        frame_out(c, recv, RESP_OK, sender, me, 0);
+        return;
+    case CMD_GET_MEMINFO:
+        if (func == FUNC_STORAGE) {
+            wr32(c, recv + 4, FUNC_STORAGE);
+            for (int i = 0; i < 24; i++) wr8(c, recv + 8 + i, vmu[255 * 512 + 0x40 + i]);
+            frame_out(c, recv, RESP_DATA, sender, me, 7);
+        } else if (func == FUNC_LCD) {
+            wr32(c, recv + 4, FUNC_LCD);
+            wr8(c, recv + 8, 47); wr8(c, recv + 9, 31); wr8(c, recv + 10, 0x10); wr8(c, recv + 11, 2);
+            frame_out(c, recv, RESP_DATA, sender, me, 2);
+        } else frame_out(c, recv, RESP_BAD_FUNC, sender, me, 0);
+        return;
+    case CMD_GET_CONDITION:
+        if (func == FUNC_CLOCK) {             /* a fixed date, so runs repeat: 1999-09-09 00:00:00 */
+            wr32(c, recv + 4, FUNC_CLOCK);
+            wr16(c, recv + 8, 1999); wr8(c, recv + 10, 9); wr8(c, recv + 11, 9);
+            wr32(c, recv + 12, 0);
+            frame_out(c, recv, RESP_DATA, sender, me, 3);
+        } else frame_out(c, recv, RESP_BAD_FUNC, sender, me, 0);
+        return;
+    case CMD_BLOCK_READ:
+        if (func == FUNC_STORAGE && words >= 2) {
+            uint32_t loc = rd32(c, data + 4), block = bswap(loc) & 0xFFFF;
+            if (block > 255) { frame_out(c, recv, RESP_RESEND, sender, me, 0); return; }
+            wr32(c, recv + 4, FUNC_STORAGE);
+            wr32(c, recv + 8, loc);
+            for (int i = 0; i < 512; i++) wr8(c, recv + 12 + i, vmu[block * 512 + i]);
+            vmu_reads++;
+            frame_out(c, recv, RESP_DATA, sender, me, 2 + 128);
+        } else frame_out(c, recv, RESP_BAD_FUNC, sender, me, 0);
+        return;
+    case CMD_BLOCK_WRITE:
+        if (func == FUNC_STORAGE && words >= 2) {
+            uint32_t loc = bswap(rd32(c, data + 4)), block = loc & 0xFFFF, phase = (loc >> 16) & 0xFF;
+            uint32_t at = block * 512 + phase * 128, len = (words - 2) * 4;
+            if (block > 255 || at + len > sizeof vmu) { frame_out(c, recv, RESP_RESEND, sender, me, 0); return; }
+            for (uint32_t i = 0; i < len; i++) vmu[at + i] = rd8(c, data + 8 + i);
+            if (vmu_file && (fseek(vmu_file, (long)at, SEEK_SET) || fwrite(vmu + at, 1, len, vmu_file) != len))
+                hle_note("VMU %s: write failed", vmu_path);
+            vmu_writes++;
+        }
+        frame_out(c, recv, RESP_OK, sender, me, 0);   /* LCD and clock writes: accepted, nothing shown yet */
+        return;
+    case CMD_GET_LAST_ERROR:                  /* ends a block write */
+        if (vmu_file) fflush(vmu_file);
+        frame_out(c, recv, RESP_OK, sender, me, 0);
+        return;
+    default:
+        hle_note("VMU command %u not handled", cmd);
+        frame_out(c, recv, RESP_UNKNOWN_CMD, sender, me, 0);
+        return;
+    }
+}
+
 static void transfer(SH4 *c, uint32_t port, uint32_t recv, uint32_t hdr, uint32_t data) {
     uint32_t cmd = hdr & 0xFF, recipient = (hdr >> 8) & 0xFF, sender = (hdr >> 16) & 0xFF;
     n_frames[cmd]++;
     int sub = recipient & 0x1F;              /* 0 = the main device, bits 0-4 = expansion slots */
+    int has_vmu = port == 0 && plugged[0] && vmu_plugged();
+    if (sub == 1 && has_vmu) {
+        vmu_transfer(c, recv, cmd, sender, (port << 6) | 1, data, hdr >> 24);
+        return;
+    }
     if (!plugged[port] || sub) { wr32(c, recv, 0xFFFFFFFFu); n_none++; return; }
-    uint32_t me = (port << 6) | 0x20;        /* main device, no expansion units */
+    uint32_t me = (port << 6) | 0x20 | (uint32_t)has_vmu;   /* main device; bit 0: slot 1 is filled */
     switch (cmd) {
     case CMD_DEVICE_INFO_REQ:
     case CMD_ALL_INFO_REQ: {
@@ -159,4 +297,5 @@ void maple_report(FILE *out) {
     fprintf(out, "maple: %lu DMA lists; frames by command:", n_dma);
     for (int k = 0; k < 256; k++) if (n_frames[k]) fprintf(out, " %d x%lu", k, n_frames[k]);
     fprintf(out, "; answered 'no device' %lu times\n", n_none);
+    if (vmu_state == 1) fprintf(out, "VMU (port A slot 1, %s): %lu block reads, %lu block writes\n", vmu_path, vmu_reads, vmu_writes);
 }
