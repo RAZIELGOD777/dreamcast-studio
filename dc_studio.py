@@ -886,6 +886,10 @@ def run_gui():
     def build_native(then=None):
         """Run native/build_native.py on this game: SH-4 code to C, compiled with the runtime, disc exported.
         then: called after a successful build (Play uses it to launch the updated game)."""
+        if WINDOWS:  # the runtime and its builder need Linux (gcc, SDL2, Python)
+            QMessageBox.information(win, "Dreamcast Studio", "Native PC games can only be built and played with the "
+                                    "Linux version for now. Decompiling and the C, C++ and Rust export work here.")
+            return
         proj = cur["proj"]
         if not proj or cur.get("native_proc"):
             return

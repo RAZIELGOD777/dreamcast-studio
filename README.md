@@ -51,7 +51,8 @@ No game data is included. Use discs you own.
 ## Windows
 
 The code runs on Windows too (Ghidra's `.bat` launchers, MinGW-w64 `gcc`/`g++`, builds for Windows
-only). This has not been tested on real Windows yet. `build_windows.py` packs it into
+only). Download `Dreamcast-Studio-Windows-x64.zip` from Releases, unzip it and run `DreamcastStudio.exe`.
+Building and playing a native PC game is Linux only for now. Not tested on a real Windows PC yet. `build_windows.py` packs it into
 `DreamcastStudio.exe` from Linux using Wine, Windows Python and PyInstaller.
 
 ## Download
